@@ -50,23 +50,26 @@ Budget RGB/rainbow backlit USB keyboards like the **Anivia KM180** wire their ha
 ## Installation
 
 ### Method 1: Debian / Ubuntu `.deb` Package (Recommended)
-Download the latest `anivia-km180-light_1.2.0_all.deb` from the [Releases](https://github.com/Grouvya/AniviaKM180Light/releases) page and install it:
+Download the latest `anivia-km180-light_1.3.0_all.deb` from the [Releases](https://github.com/Grouvya/AniviaKM180Light/releases) page and install it:
 ```bash
-sudo apt install ./anivia-km180-light_1.2.0_all.deb
+sudo apt install ./anivia-km180-light_1.3.0_all.deb
 ```
+The `.deb` installer **automatically detects GNOME Shell**—if GNOME is available, it installs and enables the **Anivia KM180 Light** GNOME Shell extension system-wide automatically (and cleanly removes it on uninstall).
 
 ### Method 2: Snap Store
 ```bash
 sudo snap install anivia-km180-light
 ```
 
-Connect the hardware and session interfaces so the snap can read keyboard LEDs and control `systemd-logind` brightness:
+Connect the hardware, session, autostart, and GNOME extension interfaces:
 ```bash
 sudo snap connect anivia-km180-light:hardware-observe
 sudo snap connect anivia-km180-light:login-session-observe
 sudo snap connect anivia-km180-light:login-session-control
 sudo snap connect anivia-km180-light:dot-config-autostart
+sudo snap connect anivia-km180-light:dot-local-share-gnome-shell-extensions
 ```
+When launched on a GNOME desktop (or by running `anivia-km180-light install-extension`), the Snap automatically detects GNOME and installs the bundled extension into `~/.local/share/gnome-shell/extensions/`.
 
 ### Method 3: Run from Source
 Install GTK4 & Libadwaita Python bindings:
@@ -110,11 +113,11 @@ gnome-extensions enable anivia-km180-light@grouvya.dev
 ```bash
 # Build .deb package
 ./build_linux.sh
-sudo apt install ./anivia-km180-light_1.2.0_all.deb
+sudo apt install ./anivia-km180-light_1.3.0_all.deb
 
 # Build .snap package
 snapcraft pack
-sudo snap install --dangerous ./anivia-km180-light_1.2.0_amd64.snap
+sudo snap install --dangerous ./anivia-km180-light_1.3.0_amd64.snap
 ```
 
 ---
@@ -131,6 +134,8 @@ anivia-km180-light watch             # Continuously keep backlight ON (Wayland g
 anivia-km180-light --device 1234:abcd on  # Target a specific USB VID:PID
 anivia-km180-light autostart-on      # Enable login autostart
 anivia-km180-light autostart-off     # Disable login autostart
+anivia-km180-light install-extension # Detect GNOME & install/update extension
+anivia-km180-light uninstall-extension # Remove user GNOME extension
 ```
 
 ---

@@ -29,7 +29,8 @@ from pathlib import Path
 
 APP_ID = "dev.grouvya.AniviaKM180Light"
 APP_NAME = "Anivia KM180 Light"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
+GNOME_EXT_UUID = "anivia-km180-light@grouvya.dev"
 SCRIPT_DIR = Path(__file__).resolve().parent
 ICON_PATH = SCRIPT_DIR / "icon.svg"
 
@@ -259,18 +260,187 @@ def load_config() -> dict:
 
 
 GNOME_EXT_SCHEMA_ID = "org.gnome.shell.extensions.anivia-km180-light"
-GNOME_EXT_SCHEMAS_DIR = REAL_HOME / ".local" / "share" / "gnome-shell" / "extensions" / "anivia-km180-light@grouvya.dev" / "schemas"
+GNOME_USER_EXT_DIR = REAL_HOME / ".local" / "share" / "gnome-shell" / "extensions" / GNOME_EXT_UUID
+GNOME_SYSTEM_EXT_DIR = Path("/usr/share/gnome-shell/extensions") / GNOME_EXT_UUID
+
+
+def is_gnome_desktop() -> bool:
+    """Return True if GNOME Shell is installed or currently active."""
+    for env_key in ("XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "XDG_SESSION_DESKTOP"):
+        if "gnome" in os.environ.get(env_key, "").lower():
+            return True
+    if shutil.which("gnome-shell") or Path("/usr/share/gnome-shell").is_dir():
+        return True
+    return False
+
+
+def _find_bundled_extension_dir() -> Path | None:
+    """Locate the packaged GNOME Shell extension source directory."""
+    candidates: list[Path] = []
+    if IS_SNAP and os.environ.get("SNAP"):
+        candidates.append(Path(os.environ["SNAP"]) / "share" / "gnome-shell" / "extensions" / GNOME_EXT_UUID)
+    candidates.extend([
+        SCRIPT_DIR / "gnome-extension" / GNOME_EXT_UUID,
+        Path("/usr/share/anivia-km180-light/gnome-extension") / GNOME_EXT_UUID,
+        GNOME_SYSTEM_EXT_DIR,
+    ])
+    for candidate in candidates:
+        if (candidate / "metadata.json").is_file() and (candidate / "extension.js").is_file():
+            return candidate
+    return None
+
+
+def _read_extension_version(ext_dir: Path) -> int:
+    try:
+        meta = json.loads((ext_dir / "metadata.json").read_text(encoding="utf-8"))
+        return int(meta.get("version", 0))
+    except Exception:
+        return 0
+
+
+def get_installed_extension_info() -> tuple[str | None, Path | None, int]:
+    """Return (scope, path, version) for installed GNOME extension ('user', 'system', or None)."""
+    if (GNOME_USER_EXT_DIR / "metadata.json").is_file():
+        return ("user", GNOME_USER_EXT_DIR, _read_extension_version(GNOME_USER_EXT_DIR))
+    if (GNOME_SYSTEM_EXT_DIR / "metadata.json").is_file():
+        return ("system", GNOME_SYSTEM_EXT_DIR, _read_extension_version(GNOME_SYSTEM_EXT_DIR))
+    return (None, None, 0)
+
+
+def _find_gnome_ext_schemas_dir() -> Path | None:
+    for ext_dir in (GNOME_USER_EXT_DIR, GNOME_SYSTEM_EXT_DIR):
+        schemas = ext_dir / "schemas"
+        if (schemas / "gschemas.compiled").is_file():
+            return schemas
+    return None
+
+
+def _enable_gnome_extension_in_shell() -> bool:
+    """Enable the GNOME extension in org.gnome.shell enabled-extensions."""
+    if not IS_SNAP and shutil.which("gnome-extensions"):
+        try:
+            proc = subprocess.run(
+                ["gnome-extensions", "enable", GNOME_EXT_UUID],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                return True
+        except Exception:
+            pass
+
+    # Fallback: add directly to org.gnome.shell enabled-extensions via Gio.Settings
+    try:
+        from gi.repository import Gio  # type: ignore
+
+        src = Gio.SettingsSchemaSource.get_default()
+        if src is not None:
+            schema = src.lookup("org.gnome.shell", True)
+            if schema is not None:
+                gs = Gio.Settings.new_full(schema, None, None)
+                enabled = list(gs.get_strv("enabled-extensions"))
+                if GNOME_EXT_UUID not in enabled:
+                    enabled.append(GNOME_EXT_UUID)
+                    gs.set_strv("enabled-extensions", enabled)
+                    Gio.Settings.sync()
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def install_gnome_extension(force: bool = False) -> tuple[bool, str]:
+    """Install/update and enable the bundled GNOME Shell extension for the current user."""
+    if not force and not is_gnome_desktop():
+        return (False, "GNOME Shell desktop not detected.")
+
+    bundled = _find_bundled_extension_dir()
+    if bundled is None:
+        return (False, "Bundled GNOME Shell extension files were not found.")
+
+    bundled_ver = _read_extension_version(bundled)
+    scope, installed_path, installed_ver = get_installed_extension_info()
+    if not force and scope == "system" and installed_ver >= bundled_ver:
+        _enable_gnome_extension_in_shell()
+        return (True, f"GNOME extension v{installed_ver} is already installed system-wide and enabled.")
+
+    target = GNOME_USER_EXT_DIR
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(bundled, target)
+        for root, dirs, files in os.walk(target):
+            os.chmod(root, 0o755)
+            for d in dirs:
+                os.chmod(Path(root) / d, 0o755)
+            for f in files:
+                os.chmod(Path(root) / f, 0o644)
+        schemas_dir = target / "schemas"
+        if schemas_dir.is_dir() and not (schemas_dir / "gschemas.compiled").is_file():
+            if shutil.which("glib-compile-schemas"):
+                subprocess.run(["glib-compile-schemas", str(schemas_dir)], capture_output=True, timeout=5)
+    except PermissionError:
+        if IS_SNAP:
+            return (
+                False,
+                "Grant Snap access first: sudo snap connect anivia-km180-light:dot-local-share-gnome-shell-extensions",
+            )
+        return (False, f"Permission denied writing to {target}")
+    except OSError as exc:
+        return (False, f"Failed to install GNOME extension: {exc}")
+
+    _enable_gnome_extension_in_shell()
+    _sync_to_gnome_gsettings(load_config())
+    return (
+        True,
+        f"GNOME Shell extension v{bundled_ver} installed & enabled (log out and back in once on Wayland if newly added).",
+    )
+
+
+def uninstall_gnome_extension() -> tuple[bool, str]:
+    """Disable and remove user-installed GNOME Shell extension."""
+    if not IS_SNAP and shutil.which("gnome-extensions"):
+        subprocess.run(["gnome-extensions", "disable", GNOME_EXT_UUID], capture_output=True, timeout=3)
+    if GNOME_USER_EXT_DIR.exists():
+        try:
+            shutil.rmtree(GNOME_USER_EXT_DIR)
+            return (True, "Removed user GNOME Shell extension.")
+        except OSError as exc:
+            return (False, f"Could not remove extension: {exc}")
+    if GNOME_SYSTEM_EXT_DIR.exists():
+        return (True, "Disabled system GNOME extension (remove the .deb package to delete system files).")
+    return (True, "GNOME Shell extension is not installed.")
+
+
+def maybe_auto_install_gnome_extension() -> tuple[bool, str] | None:
+    """Automatically install/update GNOME extension on GNOME desktops when bundled version is newer."""
+    if not is_gnome_desktop():
+        return None
+    bundled = _find_bundled_extension_dir()
+    if bundled is None:
+        return None
+    bundled_ver = _read_extension_version(bundled)
+    scope, _path, installed_ver = get_installed_extension_info()
+    if scope is not None and installed_ver >= bundled_ver:
+        return None
+    cfg = load_config()
+    if cfg.get("extension_auto_install_declined"):
+        return None
+    return install_gnome_extension(force=False)
 
 
 def _sync_to_gnome_gsettings(data: dict) -> None:
     """Mirror shared config into the GNOME extension GSettings schema if installed."""
-    if IS_SNAP or not (GNOME_EXT_SCHEMAS_DIR / "gschemas.compiled").is_file():
+    schemas_dir = _find_gnome_ext_schemas_dir()
+    if IS_SNAP or schemas_dir is None:
         return
     try:
         from gi.repository import Gio  # type: ignore
 
         source = Gio.SettingsSchemaSource.new_from_directory(
-            str(GNOME_EXT_SCHEMAS_DIR),
+            str(schemas_dir),
             Gio.SettingsSchemaSource.get_default(),
             False,
         )
@@ -880,14 +1050,31 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self._updating_ui = False
             self._device_rows: list[tuple[KeyboardLED, Gtk.Switch, Gtk.CheckButton, Gtk.Label]] = []
             self._systemd_supported = can_manage_systemd_user()
-            self._gnome_ext_installed = (GNOME_EXT_SCHEMAS_DIR / "gschemas.compiled").is_file()
+            self._is_gnome = is_gnome_desktop()
+            self._gnome_ext_installed = _find_gnome_ext_schemas_dir() is not None
             self._poll_source_id = 0
             self._service_sync_tick = 0
 
             self._install_actions()
             self._build_ui()
             self._refresh_devices()
+            self.connect("close-request", self._on_close_request)
+
+            # Auto-install/update GNOME Shell extension on GNOME desktops (including Snap!)
+            auto_res = maybe_auto_install_gnome_extension()
+            if auto_res is not None:
+                ok, msg = auto_res
+                self._refresh_extension_row()
+                if ok:
+                    self._toast(msg, timeout=4)
+
             self._restart_poll_timer()
+
+        def _on_close_request(self, *_args: object) -> bool:
+            if self._poll_source_id:
+                GLib.Source.remove(self._poll_source_id)
+                self._poll_source_id = 0
+            return False
 
         def _install_actions(self) -> None:
             toggle_act = Gio.SimpleAction.new("toggle", None)
@@ -1045,6 +1232,19 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self.indicator_row.connect("notify::selected", self._on_indicator_changed)
             guard_group.add(self.indicator_row)
 
+            # GNOME Shell Extension status & installer row (visible on GNOME desktops)
+            self.ext_row = Adw.ActionRow(
+                title="GNOME Shell Extension",
+                subtitle="Checking extension status...",
+            )
+            self.ext_action_btn = Gtk.Button(label="Install", valign=Gtk.Align.CENTER)
+            self.ext_action_btn.add_css_class("pill")
+            self.ext_action_btn.connect("clicked", self._on_install_extension_clicked)
+            self.ext_row.add_suffix(self.ext_action_btn)
+            self.ext_row.set_visible(self._is_gnome and _find_bundled_extension_dir() is not None)
+            guard_group.add(self.ext_row)
+            self._refresh_extension_row()
+
             content.append(guard_group)
 
             # Detected Keyboards Group
@@ -1133,6 +1333,33 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self.poll_interval_ms = max(200, min(5000, int(round(row.get_value()))))
             self._save_state()
             self._restart_poll_timer()
+
+        def _refresh_extension_row(self) -> None:
+            if not hasattr(self, "ext_row"):
+                return
+            bundled = _find_bundled_extension_dir()
+            bundled_ver = _read_extension_version(bundled) if bundled else 0
+            scope, _path, installed_ver = get_installed_extension_info()
+            self._gnome_ext_installed = _find_gnome_ext_schemas_dir() is not None
+            self.indicator_row.set_visible(self._gnome_ext_installed)
+
+            if scope is None:
+                self.ext_row.set_subtitle("Not installed — adds Quick Settings toggle &amp; top-bar indicator")
+                self.ext_action_btn.set_label("Install")
+                self.ext_action_btn.add_css_class("suggested-action")
+            elif installed_ver < bundled_ver:
+                self.ext_row.set_subtitle(f"Installed v{installed_ver} ({scope}) — update v{bundled_ver} available")
+                self.ext_action_btn.set_label("Update")
+                self.ext_action_btn.add_css_class("suggested-action")
+            else:
+                self.ext_row.set_subtitle(f"Installed v{installed_ver} ({scope}) — synced with app settings")
+                self.ext_action_btn.set_label("Reinstall")
+                self.ext_action_btn.remove_css_class("suggested-action")
+
+        def _on_install_extension_clicked(self, _btn: Gtk.Button) -> None:
+            ok, msg = install_gnome_extension(force=True)
+            self._refresh_extension_row()
+            self._toast(msg, timeout=5)
 
         def _on_indicator_changed(self, row: Adw.ComboRow, _pspec: object) -> None:
             if self._updating_ui:
@@ -1505,7 +1732,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["on", "off", "toggle", "status", "watch", "gui", "autostart-on", "autostart-off"],
+        choices=[
+            "on",
+            "off",
+            "toggle",
+            "status",
+            "watch",
+            "gui",
+            "autostart-on",
+            "autostart-off",
+            "install-extension",
+            "uninstall-extension",
+        ],
         default=None,
         help="Action to perform (default: 'gui' in graphical sessions, 'on' otherwise).",
     )
@@ -1575,6 +1813,14 @@ def main(argv: list[str] | None = None) -> int:
             cfg["autostart_enabled"] = False
             cfg["turn_on_startup"] = False
             save_config(cfg)
+        print(msg)
+        return 0 if ok else 1
+    if cmd == "install-extension":
+        ok, msg = install_gnome_extension(force=True)
+        print(msg)
+        return 0 if ok else 1
+    if cmd == "uninstall-extension":
+        ok, msg = uninstall_gnome_extension()
         print(msg)
         return 0 if ok else 1
     if cmd == "gui":

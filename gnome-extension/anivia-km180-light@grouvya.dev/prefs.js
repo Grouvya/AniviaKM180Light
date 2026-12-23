@@ -190,7 +190,7 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
 
         const devicesGroup = new Adw.PreferencesGroup({
             title: 'Connected USB Keyboards',
-            description: 'Check keyboards to include in master controls & guard. Toggle individual switches to test which USB device is your Anivia KM180.',
+            description: 'Check keyboards to include in master controls &amp; guard. Toggle individual switches to test which USB device is your Anivia KM180.',
             header_suffix: refreshBtn,
         });
         const devicesListBox = new Gtk.ListBox({
@@ -477,12 +477,16 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
             if (updatingUi)
                 return;
             const val = Math.round(intervalRow.value);
+            if (val === settings.get_int('poll-interval-ms'))
+                return;
             settings.set_int('poll-interval-ms', val);
             lastConfigMtime = writeSharedConfig({poll_interval_ms: val});
         });
 
         indicatorRow.connect('notify::selected', () => {
             if (updatingUi)
+                return;
+            if (indicatorRow.selected === settings.get_int('show-indicator'))
                 return;
             settings.set_int('show-indicator', indicatorRow.selected);
             lastConfigMtime = writeSharedConfig({show_indicator: indicatorRow.selected});
