@@ -9,6 +9,8 @@ venv/
 *.snap
 *.deb
 *.AppImage
+*.shell-extension.zip
+gschemas.compiled
 AppDir/
 deb_package/
 dist/

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.anivia-km180-light" path="/org/gnome/shell/extensions/anivia-km180-light/">
+    <key name="keep-on" type="b">
+      <default>true</default>
+      <summary>Keep keyboard light on (Wayland Guard)</summary>
+      <description>Automatically restore the Scroll Lock LED when Caps Lock, Num Lock, or USB replugging resets it.</description>
+    </key>
+    <key name="turn-on-startup" type="b">
+      <default>true</default>
+      <summary>Turn on light when GNOME Shell starts</summary>
+      <description>Automatically turn on the keyboard backlight when the extension is enabled.</description>
+    </key>
+    <key name="show-indicator" type="i">
+      <default>0</default>
+      <range min="0" max="2"/>
+      <summary>Top bar indicator visibility</summary>
+      <description>0 = Always show, 1 = Show only when light is ON, 2 = Hide indicator.</description>
+    </key>
+    <key name="poll-interval-ms" type="i">
+      <default>500</default>
+      <range min="200" max="5000"/>
+      <summary>Wayland guard check interval (ms)</summary>
+      <description>How often to check LED brightness and restore it if Wayland Guard is active.</description>
+    </key>
+    <key name="selected-usb-ids" type="as">
+      <default>[]</default>
+      <summary>Selected USB keyboard IDs</summary>
+      <description>List of USB VID:PID strings (e.g. 1234:abcd) to control. Empty controls all detected keyboards.</description>
+    </key>
+  </schema>
+</schemalist>

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Light rays -->
+  <g fill="#bebebe">
+    <rect x="7.25" y="1" width="1.5" height="2.6" rx="0.75"/>
+    <rect x="3.5" y="1.9" width="1.5" height="2.4" rx="0.75" transform="rotate(-35 4.25 3.1)"/>
+    <rect x="11" y="1.9" width="1.5" height="2.4" rx="0.75" transform="rotate(35 11.75 3.1)"/>
+  </g>
+  <!-- Keyboard outline with lit keys -->
+  <path fill="#bebebe" d="M2.5 5.5A1.5 1.5 0 0 0 1 7v6a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 15 13V7a1.5 1.5 0 0 0-1.5-1.5h-11zm0.5 1.5h1.5v1.5H3V7zm2.5 0H7v1.5H5.5V7zM8 7h1.5v1.5H8V7zm2.5 0H12v1.5h-1.5V7zM3 9.5h2V11H3V9.5zm3 0h1.5V11H6V9.5zm2.5 0H10V11H8.5V9.5zm2.5 0h2V11h-2V9.5zM4.5 12h7v1.2h-7V12z"/>
+</svg>

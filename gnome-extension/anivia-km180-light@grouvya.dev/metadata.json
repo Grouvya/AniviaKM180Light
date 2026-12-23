@@ -1,0 +1,16 @@
+{
+  "uuid": "anivia-km180-light@grouvya.dev",
+  "name": "Anivia KM180 Light",
+  "description": "Quick Settings toggle, top-bar indicator, and automatic Wayland guard for the Anivia KM180 (and Scroll Lock–backlit) USB keyboard backlight — no sudo required.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ],
+  "settings-schema": "org.gnome.shell.extensions.anivia-km180-light",
+  "url": "https://github.com/Grouvya/AniviaKM180Light",
+  "version": 1
+}

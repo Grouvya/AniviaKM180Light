@@ -89,7 +89,21 @@ chmod +x km180_light.py
 ./km180_light.py
 ```
 
-### Method 4: Build Packages Locally
+### Method 4: GNOME Shell Extension (GNOME 45 – 50)
+Control your Anivia KM180 backlight directly from **GNOME Quick Settings** and the top panel (with built-in Wayland Guard, per-keyboard toggles, and Libadwaita preferences):
+
+```bash
+# Install from source
+./gnome-extension/install_extension.sh
+gnome-extensions enable anivia-km180-light@grouvya.dev
+
+# Or install the prebuilt ZIP from GitHub Releases
+gnome-extensions install --force anivia-km180-light@grouvya.dev.shell-extension.zip
+gnome-extensions enable anivia-km180-light@grouvya.dev
+```
+*(On Wayland, log out and log back in once after first install so GNOME Shell loads the new extension.)*
+
+### Method 5: Build Packages Locally
 ```bash
 # Build .deb package
 ./build_linux.sh
@@ -137,6 +151,9 @@ AniviaKM180Light/
 ├── icon.png                         # 256×256 PNG icon
 ├── anivia-km180-light.desktop       # Desktop launcher
 ├── build_linux.sh                   # .deb and AppDir packaging script
+├── gnome-extension/
+│   ├── anivia-km180-light@grouvya.dev/  # GNOME Shell 45–50 Quick Settings extension
+│   └── install_extension.sh             # Schema compiler, installer & EGO ZIP packager
 ├── snap/
 │   ├── snapcraft.yaml               # Snapcraft (core24 + gnome extension) recipe
 │   └── gui/                         # Snap desktop entry & 256×256 PNG icon
