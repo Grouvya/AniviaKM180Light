@@ -29,7 +29,7 @@ from pathlib import Path
 
 APP_ID = "dev.grouvya.AniviaKM180Light"
 APP_NAME = "Anivia KM180 Light"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GNOME_EXT_UUID = "anivia-km180-light@grouvya.dev"
 SCRIPT_DIR = Path(__file__).resolve().parent
 ICON_PATH = SCRIPT_DIR / "icon.svg"
@@ -431,11 +431,21 @@ def maybe_auto_install_gnome_extension() -> tuple[bool, str] | None:
     return install_gnome_extension(force=False)
 
 
-def _sync_to_gnome_gsettings(data: dict) -> None:
-    """Mirror shared config into the GNOME extension GSettings schema if installed."""
+def read_config_raw() -> str:
+    for candidate in (CONFIG_FILE, XDG_CONFIG / "anivia-km180-light" / "config.json"):
+        try:
+            if candidate.is_file():
+                return candidate.read_text(encoding="utf-8")
+        except OSError:
+            pass
+    return ""
+
+
+def _open_gnome_gsettings() -> object | None:
+    """Return a Gio.Settings instance for the GNOME extension schema if installed."""
     schemas_dir = _find_gnome_ext_schemas_dir()
     if IS_SNAP or schemas_dir is None:
-        return
+        return None
     try:
         from gi.repository import Gio  # type: ignore
 
@@ -445,11 +455,22 @@ def _sync_to_gnome_gsettings(data: dict) -> None:
             False,
         )
         if source is None:
-            return
+            return None
         schema = source.lookup(GNOME_EXT_SCHEMA_ID, True)
         if schema is None:
-            return
-        gs = Gio.Settings.new_full(schema, None, None)
+            return None
+        return Gio.Settings.new_full(schema, None, None)
+    except Exception:
+        return None
+
+
+def _sync_to_gnome_gsettings(data: dict) -> None:
+    """Mirror shared config into the GNOME extension GSettings schema if installed."""
+    gs = _open_gnome_gsettings()
+    if gs is None:
+        return
+    try:
+        from gi.repository import Gio  # type: ignore
 
         if isinstance(data.get("keep_on"), bool) and gs.get_boolean("keep-on") != data["keep_on"]:
             gs.set_boolean("keep-on", data["keep_on"])
@@ -473,7 +494,7 @@ def _sync_to_gnome_gsettings(data: dict) -> None:
         pass
 
 
-def save_config(data: dict, sync_gsettings: bool = True) -> None:
+def save_config(data: dict, sync_gsettings: bool = True) -> str:
     """Atomically write shared config so GUI, CLI, watch daemon, and GNOME extension stay in sync."""
     target = _config_path_writable()
     payload = dict(data)
@@ -497,6 +518,7 @@ def save_config(data: dict, sync_gsettings: bool = True) -> None:
 
     if sync_gsettings:
         _sync_to_gnome_gsettings(payload)
+    return raw
 
 
 def filter_devices(
@@ -1036,7 +1058,10 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self.set_size_request(400, 500)
 
             self.config = load_config()
-            self._last_cfg_mtime = config_mtime()
+            self._last_cfg_raw = read_config_raw()
+            self._syncing_gsettings = False
+            self._gnome_gs = _open_gnome_gsettings()
+            self._config_monitor = None
             self.keep_on = bool(self.config.get("keep_on", False))
             self.desired_on = bool(self.config.get("desired_on", True))
             self.poll_interval_ms = max(200, min(5000, int(self.config.get("poll_interval_ms", 500))))
@@ -1058,6 +1083,7 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self._install_actions()
             self._build_ui()
             self._refresh_devices()
+            self._setup_live_monitors()
             self.connect("close-request", self._on_close_request)
 
             # Auto-install/update GNOME Shell extension on GNOME desktops (including Snap!)
@@ -1070,10 +1096,75 @@ def create_main_window(app: object, controller: LogindController) -> object:
 
             self._restart_poll_timer()
 
+        def _setup_live_monitors(self) -> None:
+            # Instant FileMonitor on ~/.config/anivia-km180-light/config.json
+            try:
+                cfg_dir = _config_path_writable().parent
+                gfile = Gio.File.new_for_path(str(cfg_dir))
+                self._config_monitor = gfile.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+                self._config_monitor.connect("changed", self._on_config_file_changed)
+            except Exception:
+                self._config_monitor = None
+
+            # Direct GSettings listener so changes made via GNOME Shell / dconf sync instantly
+            if self._gnome_gs is not None:
+                try:
+                    self._gnome_gs.connect("changed", self._on_gsettings_changed)
+                except Exception:
+                    pass
+
+        def _on_config_file_changed(self, _mon: object, file: object, _other: object, _ev: object) -> None:
+            if file is not None and file.get_basename() == "config.json":
+                self._sync_external_config()
+
+        def _on_gsettings_changed(self, gs: object, key: str) -> None:
+            if self._syncing_gsettings or self._updating_ui:
+                return
+            self._updating_ui = True
+            changed = False
+            if key == "keep-on":
+                val = gs.get_boolean("keep-on")
+                if self.keep_on != val:
+                    self.keep_on = val
+                    self.keep_on_row.set_active(val)
+                    changed = True
+            elif key == "poll-interval-ms":
+                val = max(200, min(5000, gs.get_int("poll-interval-ms")))
+                if self.poll_interval_ms != val:
+                    self.poll_interval_ms = val
+                    self.interval_row.set_value(val)
+                    self._restart_poll_timer()
+                    changed = True
+            elif key == "show-indicator":
+                val = max(0, min(2, gs.get_int("show-indicator")))
+                if self.show_indicator != val:
+                    self.show_indicator = val
+                    self.indicator_row.set_selected(val)
+                    changed = True
+            elif key == "selected-usb-ids":
+                vals = {x.lower() for x in gs.get_strv("selected-usb-ids") if x}
+                if self.selected_ids != vals:
+                    self.selected_ids = vals
+                    for dev, _sw, check, _badge in self._device_rows:
+                        check.set_active((not self.selected_ids) or (dev.key in self.selected_ids))
+                    changed = True
+            elif key == "turn-on-startup":
+                val = gs.get_boolean("turn-on-startup")
+                if self.autostart_row.get_active() != val:
+                    set_autostart(val)
+                    self.autostart_row.set_active(val)
+                    changed = True
+            self._updating_ui = False
+            if changed:
+                self._save_state(sync_gsettings=False)
+
         def _on_close_request(self, *_args: object) -> bool:
             if self._poll_source_id:
                 GLib.Source.remove(self._poll_source_id)
                 self._poll_source_id = 0
+            if self._config_monitor is not None:
+                self._config_monitor.cancel()
+                self._config_monitor = None
             return False
 
         def _install_actions(self) -> None:
@@ -1275,7 +1366,7 @@ def create_main_window(app: object, controller: LogindController) -> object:
                 self._poll_source_id = 0
             self._poll_source_id = GLib.timeout_add(self.poll_interval_ms, self._poll_tick)
 
-        def _save_state(self) -> None:
+        def _save_state(self, sync_gsettings: bool = True) -> None:
             self.config["desired_on"] = self.desired_on
             self.config["keep_on"] = self.keep_on
             self.config["bg_guard_enabled"] = self.bg_guard_row.get_active() if self._systemd_supported else False
@@ -1285,17 +1376,23 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self.config["show_indicator"] = self.show_indicator
             self.config["selected_usb_ids"] = sorted(self.selected_ids)
             self.config["disabled_usb_ids"] = sorted(self.disabled_ids)
-            save_config(self.config)
-            self._last_cfg_mtime = config_mtime()
+            self._syncing_gsettings = True
+            try:
+                self._last_cfg_raw = save_config(self.config, sync_gsettings=sync_gsettings)
+            finally:
+                self._syncing_gsettings = False
 
         def _sync_external_config(self) -> None:
             """Pick up changes written by CLI or GNOME Shell extension without fighting."""
-            mtime = config_mtime()
-            if mtime <= self._last_cfg_mtime:
+            raw = read_config_raw()
+            if not raw or raw == self._last_cfg_raw:
                 return
-            self._last_cfg_mtime = mtime
-            cfg = load_config()
-            if not cfg:
+            self._last_cfg_raw = raw
+            try:
+                cfg = json.loads(raw)
+                if not isinstance(cfg, dict):
+                    return
+            except json.JSONDecodeError:
                 return
             self.config = cfg
             self.keep_on = bool(cfg.get("keep_on", self.keep_on))
@@ -1311,10 +1408,15 @@ def create_main_window(app: object, controller: LogindController) -> object:
                 x.lower() for x in cfg.get("disabled_usb_ids", []) if isinstance(x, str)
             }
             self._updating_ui = True
-            self.keep_on_row.set_active(self.keep_on)
-            self.autostart_row.set_active(is_autostart_enabled())
+            if self.keep_on_row.get_active() != self.keep_on:
+                self.keep_on_row.set_active(self.keep_on)
+            auto_on = is_autostart_enabled()
+            if self.autostart_row.get_active() != auto_on:
+                self.autostart_row.set_active(auto_on)
             if self._systemd_supported:
-                self.bg_guard_row.set_active(is_background_guard_active())
+                svc_on = is_background_guard_active()
+                if self.bg_guard_row.get_active() != svc_on:
+                    self.bg_guard_row.set_active(svc_on)
             if int(round(self.interval_row.get_value())) != self.poll_interval_ms:
                 self.interval_row.set_value(self.poll_interval_ms)
             if self.indicator_row.get_selected() != self.show_indicator:
@@ -1371,15 +1473,15 @@ def create_main_window(app: object, controller: LogindController) -> object:
             if self._updating_ui:
                 return
             enabled = row.get_active()
-            if enabled:
-                self.keep_on = True
-                self.desired_on = True
-                self._updating_ui = True
-                self.keep_on_row.set_active(True)
-                self._updating_ui = False
-            self._save_state()
             ok, msg = set_background_guard(enabled)
             if ok:
+                if enabled:
+                    self.keep_on = True
+                    self.desired_on = True
+                    self._updating_ui = True
+                    self.keep_on_row.set_active(True)
+                    self._updating_ui = False
+                self._save_state()
                 self._toast(msg, timeout=3)
                 if enabled:
                     self._set_selected(True, silent=True)
@@ -1488,9 +1590,11 @@ def create_main_window(app: object, controller: LogindController) -> object:
             else:
                 self.selected_ids.discard(key)
 
-            # Empty set means "all detected keyboards"
-            if self.selected_ids == all_keys:
+            # Normalize: if every live keyboard is checked (or none), store [] meaning "all keyboards"
+            if all_keys and (all_keys.issubset(self.selected_ids) or not (self.selected_ids & all_keys)):
                 self.selected_ids.clear()
+            else:
+                self.selected_ids &= all_keys
 
             self._save_state()
             self._update_hero([d for d, _, _, _ in self._device_rows])

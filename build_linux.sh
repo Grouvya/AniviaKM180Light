@@ -2,7 +2,7 @@
 set -e
 
 APP_NAME="anivia-km180-light"
-VERSION="1.3.0"
+VERSION="1.3.1"
 EXT_UUID="anivia-km180-light@grouvya.dev"
 EXT_SRC="gnome-extension/$EXT_UUID"
 APP_DIR="AppDir"

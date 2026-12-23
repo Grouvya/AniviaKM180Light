@@ -50,9 +50,9 @@ Budget RGB/rainbow backlit USB keyboards like the **Anivia KM180** wire their ha
 ## Installation
 
 ### Method 1: Debian / Ubuntu `.deb` Package (Recommended)
-Download the latest `anivia-km180-light_1.3.0_all.deb` from the [Releases](https://github.com/Grouvya/AniviaKM180Light/releases) page and install it:
+Download the latest `anivia-km180-light_1.3.1_all.deb` from the [Releases](https://github.com/Grouvya/AniviaKM180Light/releases) page and install it:
 ```bash
-sudo apt install ./anivia-km180-light_1.3.0_all.deb
+sudo apt install ./anivia-km180-light_1.3.1_all.deb
 ```
 The `.deb` installer **automatically detects GNOME Shell**—if GNOME is available, it installs and enables the **Anivia KM180 Light** GNOME Shell extension system-wide automatically (and cleanly removes it on uninstall).
 
@@ -113,11 +113,11 @@ gnome-extensions enable anivia-km180-light@grouvya.dev
 ```bash
 # Build .deb package
 ./build_linux.sh
-sudo apt install ./anivia-km180-light_1.3.0_all.deb
+sudo apt install ./anivia-km180-light_1.3.1_all.deb
 
 # Build .snap package
 snapcraft pack
-sudo snap install --dangerous ./anivia-km180-light_1.3.0_amd64.snap
+sudo snap install --dangerous ./anivia-km180-light_1.3.1_amd64.snap
 ```
 
 ---

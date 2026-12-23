@@ -53,12 +53,23 @@ export function getSharedConfigMtime() {
     }
 }
 
-export function readSharedConfig() {
+export function getSharedConfigRaw() {
     try {
         const file = Gio.File.new_for_path(getSharedConfigPath());
         const [ok, bytes] = file.load_contents(null);
-        if (ok) {
-            const parsed = JSON.parse(DECODER.decode(bytes));
+        if (ok)
+            return DECODER.decode(bytes);
+    } catch {
+        // Missing or unreadable
+    }
+    return '';
+}
+
+export function readSharedConfig() {
+    try {
+        const raw = getSharedConfigRaw();
+        if (raw) {
+            const parsed = JSON.parse(raw);
             if (parsed && typeof parsed === 'object')
                 return parsed;
         }
@@ -79,7 +90,8 @@ export function writeSharedConfig(patch) {
             ...patch,
             updated_at: Math.round(Date.now()) / 1000,
         };
-        const data = ENCODER.encode(`${JSON.stringify(next, null, 2)}\n`);
+        const raw = `${JSON.stringify(next, null, 2)}\n`;
+        const data = ENCODER.encode(raw);
         const file = Gio.File.new_for_path(path);
         file.replace_contents(
             data,
@@ -88,10 +100,19 @@ export function writeSharedConfig(patch) {
             Gio.FileCreateFlags.REPLACE_DESTINATION,
             null
         );
-        return getSharedConfigMtime();
+        return raw;
     } catch {
-        return 0;
+        return '';
     }
+}
+
+export function normalizeSelectedIds(selectedSet, liveKeys) {
+    if (liveKeys.length === 0)
+        return [...selectedSet].sort();
+    const allLiveIncluded = liveKeys.every(k => selectedSet.has(k));
+    if (allLiveIncluded || selectedSet.size === 0)
+        return [];
+    return liveKeys.filter(k => selectedSet.has(k)).sort();
 }
 
 export function readTextFile(path) {

@@ -9,10 +9,11 @@ import {
     LogindLedController,
     checkSystemdServiceAsync,
     discoverKeyboards,
-    getSharedConfigMtime,
+    getConfigDir,
+    getSharedConfigRaw,
     isAutostartEnabled,
+    normalizeSelectedIds,
     readIntFile,
-    readSharedConfig,
     setAutostart,
     setSystemdServiceAsync,
     writeSharedConfig,
@@ -25,9 +26,12 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
         window.set_default_size(540, 740);
 
         let updatingUi = false;
-        let lastConfigMtime = 0;
+        let lastConfigRaw = '';
         let deviceRows = [];
         let disabledIds = new Set();
+        let serviceTick = 0;
+        let configMonitor = null;
+        let configMonitorId = 0;
 
         const toast = message => {
             const t = Adw.Toast.new(message);
@@ -35,35 +39,67 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
             window.add_toast(t);
         };
 
-        // Sync initial settings from shared config.json if newer/present
+        const refreshServiceAndAutostart = () => {
+            updatingUi = true;
+            const autoOn = isAutostartEnabled();
+            if (autostartRow.active !== autoOn)
+                autostartRow.set_active(autoOn);
+            updatingUi = false;
+
+            checkSystemdServiceAsync((available, active) => {
+                bgGuardRow.set_visible(available);
+                if (available && bgGuardRow.active !== active) {
+                    updatingUi = true;
+                    bgGuardRow.set_active(active);
+                    updatingUi = false;
+                }
+            });
+        };
+
+        // Sync settings from shared config.json whenever it changes externally
         const pullSharedConfig = (force = false) => {
-            const mtime = getSharedConfigMtime();
-            if (mtime === 0 || (!force && mtime <= lastConfigMtime))
+            const raw = getSharedConfigRaw();
+            if (!raw || (!force && raw === lastConfigRaw))
                 return;
-            lastConfigMtime = mtime;
-            const cfg = readSharedConfig();
+            lastConfigRaw = raw;
+
+            let cfg;
+            try {
+                cfg = JSON.parse(raw);
+                if (!cfg || typeof cfg !== 'object')
+                    return;
+            } catch {
+                return;
+            }
 
             updatingUi = true;
             if (typeof cfg.keep_on === 'boolean') {
                 if (settings.get_boolean('keep-on') !== cfg.keep_on)
                     settings.set_boolean('keep-on', cfg.keep_on);
-                keepOnRow.set_active(cfg.keep_on);
+                if (keepOnRow.active !== cfg.keep_on)
+                    keepOnRow.set_active(cfg.keep_on);
             }
             if (typeof cfg.turn_on_startup === 'boolean') {
                 if (settings.get_boolean('turn-on-startup') !== cfg.turn_on_startup)
                     settings.set_boolean('turn-on-startup', cfg.turn_on_startup);
             }
+            if (typeof cfg.autostart_enabled === 'boolean' && autostartRow.active !== cfg.autostart_enabled)
+                autostartRow.set_active(cfg.autostart_enabled);
+            if (typeof cfg.bg_guard_enabled === 'boolean' && bgGuardRow.visible && bgGuardRow.active !== cfg.bg_guard_enabled)
+                bgGuardRow.set_active(cfg.bg_guard_enabled);
             if (typeof cfg.poll_interval_ms === 'number') {
                 const clamped = Math.min(5000, Math.max(200, Math.round(cfg.poll_interval_ms)));
                 if (settings.get_int('poll-interval-ms') !== clamped)
                     settings.set_int('poll-interval-ms', clamped);
-                intervalRow.set_value(clamped);
+                if (Math.round(intervalRow.value) !== clamped)
+                    intervalRow.set_value(clamped);
             }
             if (typeof cfg.show_indicator === 'number') {
                 const clamped = Math.min(2, Math.max(0, Math.round(cfg.show_indicator)));
                 if (settings.get_int('show-indicator') !== clamped)
                     settings.set_int('show-indicator', clamped);
-                indicatorRow.set_selected(clamped);
+                if (indicatorRow.selected !== clamped)
+                    indicatorRow.set_selected(clamped);
             }
             if (Array.isArray(cfg.disabled_usb_ids)) {
                 disabledIds = new Set(
@@ -81,8 +117,8 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
                 if (incoming.join(',') !== existing.join(','))
                     settings.set_strv('selected-usb-ids', incoming);
             }
-            autostartRow.set_active(isAutostartEnabled());
             updatingUi = false;
+            refreshServiceAndAutostart();
         };
 
         const page = new Adw.PreferencesPage({
@@ -291,12 +327,9 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
                     else
                         current.delete(dev.key);
 
-                    const next =
-                        current.size === allKeys.length || current.size === 0
-                            ? []
-                            : [...current].sort();
+                    const next = normalizeSelectedIds(current, allKeys);
                     settings.set_strv('selected-usb-ids', next);
-                    lastConfigMtime = writeSharedConfig({selected_usb_ids: next});
+                    lastConfigRaw = writeSharedConfig({selected_usb_ids: next});
                     updateStatusHeader();
                 });
                 row.add_prefix(check);
@@ -319,7 +352,7 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
 
                     if (state) {
                         disabledIds.delete(dev.key);
-                        lastConfigMtime = writeSharedConfig({
+                        lastConfigRaw = writeSharedConfig({
                             desired_on: true,
                             disabled_usb_ids: [...disabledIds].sort(),
                         });
@@ -333,7 +366,7 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
                             keepOnRow.set_active(false);
                             updatingUi = false;
                         }
-                        lastConfigMtime = writeSharedConfig({
+                        lastConfigRaw = writeSharedConfig({
                             disabled_usb_ids: [...disabledIds].sort(),
                             ...(allDisabled ? {desired_on: false, keep_on: false} : {}),
                         });
@@ -365,7 +398,7 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
         const setSelected = wantOn => {
             if (wantOn) {
                 disabledIds.clear();
-                lastConfigMtime = writeSharedConfig({
+                lastConfigRaw = writeSharedConfig({
                     desired_on: true,
                     disabled_usb_ids: [],
                 });
@@ -374,7 +407,7 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
                 settings.set_boolean('keep-on', false);
                 keepOnRow.set_active(false);
                 updatingUi = false;
-                lastConfigMtime = writeSharedConfig({
+                lastConfigRaw = writeSharedConfig({
                     desired_on: false,
                     keep_on: false,
                 });
@@ -413,26 +446,27 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
             if (updatingUi)
                 return;
             const enabled = bgGuardRow.active;
-            if (enabled) {
-                updatingUi = true;
-                settings.set_boolean('keep-on', true);
-                keepOnRow.set_active(true);
-                updatingUi = false;
-                lastConfigMtime = writeSharedConfig({
-                    bg_guard_enabled: true,
-                    keep_on: true,
-                    desired_on: true,
-                });
-            } else {
-                lastConfigMtime = writeSharedConfig({bg_guard_enabled: false});
-            }
             setSystemdServiceAsync(enabled, (ok, msg) => {
                 if (!ok) {
                     updatingUi = true;
                     bgGuardRow.set_active(!enabled);
                     updatingUi = false;
-                } else if (enabled) {
+                    toast(msg);
+                    return;
+                }
+                if (enabled) {
+                    updatingUi = true;
+                    settings.set_boolean('keep-on', true);
+                    keepOnRow.set_active(true);
+                    updatingUi = false;
+                    lastConfigRaw = writeSharedConfig({
+                        bg_guard_enabled: true,
+                        keep_on: true,
+                        desired_on: true,
+                    });
                     setSelected(true);
+                } else {
+                    lastConfigRaw = writeSharedConfig({bg_guard_enabled: false});
                 }
                 toast(msg);
             });
@@ -443,7 +477,7 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
                 return;
             const active = keepOnRow.active;
             settings.set_boolean('keep-on', active);
-            lastConfigMtime = writeSharedConfig({
+            lastConfigRaw = writeSharedConfig({
                 keep_on: active,
                 ...(active ? {desired_on: true} : {}),
             });
@@ -466,7 +500,7 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
                 return;
             }
             settings.set_boolean('turn-on-startup', enabled);
-            lastConfigMtime = writeSharedConfig({
+            lastConfigRaw = writeSharedConfig({
                 autostart_enabled: enabled,
                 turn_on_startup: enabled,
             });
@@ -480,7 +514,7 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
             if (val === settings.get_int('poll-interval-ms'))
                 return;
             settings.set_int('poll-interval-ms', val);
-            lastConfigMtime = writeSharedConfig({poll_interval_ms: val});
+            lastConfigRaw = writeSharedConfig({poll_interval_ms: val});
         });
 
         indicatorRow.connect('notify::selected', () => {
@@ -489,24 +523,39 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
             if (indicatorRow.selected === settings.get_int('show-indicator'))
                 return;
             settings.set_int('show-indicator', indicatorRow.selected);
-            lastConfigMtime = writeSharedConfig({show_indicator: indicatorRow.selected});
+            lastConfigRaw = writeSharedConfig({show_indicator: indicatorRow.selected});
         });
+
+        // Instant FileMonitor on ~/.config/anivia-km180-light/config.json
+        try {
+            const dirPath = getConfigDir();
+            GLib.mkdir_with_parents(dirPath, 0o755);
+            configMonitor = Gio.File.new_for_path(dirPath).monitor_directory(
+                Gio.FileMonitorFlags.NONE,
+                null
+            );
+            configMonitorId = configMonitor.connect('changed', (_mon, file) => {
+                if (file && file.get_basename() === 'config.json') {
+                    pullSharedConfig(false);
+                    syncDeviceStates();
+                }
+            });
+        } catch {
+            // Polling fallback still handles sync
+        }
 
         // Initial load
         pullSharedConfig(true);
         rebuildDevicesList(false);
-        checkSystemdServiceAsync((available, active) => {
-            bgGuardRow.set_visible(available);
-            if (available) {
-                updatingUi = true;
-                bgGuardRow.set_active(active);
-                updatingUi = false;
-            }
-        });
+        refreshServiceAndAutostart();
 
         // Live sync timer while Preferences window is open
-        const pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 600, () => {
+        const pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             pullSharedConfig(false);
+            serviceTick = (serviceTick + 1) % 4;
+            if (serviceTick === 0)
+                refreshServiceAndAutostart();
+
             const liveNames = discoverKeyboards().map(d => d.ledName).join(',');
             const shownNames = deviceRows.map(r => r.dev.ledName).join(',');
             if (liveNames !== shownNames)
@@ -518,6 +567,14 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
 
         window.connect('close-request', () => {
             GLib.Source.remove(pollId);
+            if (configMonitor) {
+                if (configMonitorId) {
+                    configMonitor.disconnect(configMonitorId);
+                    configMonitorId = 0;
+                }
+                configMonitor.cancel();
+                configMonitor = null;
+            }
             controller.destroy();
             return false;
         });

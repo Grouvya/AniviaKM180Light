@@ -17,7 +17,7 @@ import {
     checkSystemdServiceAsync,
     discoverKeyboards,
     getConfigDir,
-    getSharedConfigMtime,
+    getSharedConfigRaw,
     isAutostartEnabled,
     readSharedConfig,
     resolveAppExecutable,
@@ -45,9 +45,10 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
         this._devices = [];
         this._deviceItems = new Map();
         this._updatingUi = false;
+        this._syncingFromConfig = false;
         this._inFlightOps = 0;
         this._disabledIds = new Set();
-        this._lastConfigMtime = 0;
+        this._lastConfigRaw = '';
         this._configMonitor = null;
         this._configMonitorId = 0;
         this._serviceTickCounter = 0;
@@ -82,7 +83,7 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
             if (this._updatingUi)
                 return;
             this._settings.set_boolean('keep-on', state);
-            this._lastConfigMtime = writeSharedConfig({
+            this._lastConfigRaw = writeSharedConfig({
                 keep_on: state,
                 ...(state ? {desired_on: true} : {}),
             });
@@ -99,24 +100,29 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
         this._bgServiceItem.connect('toggled', (_item, state) => {
             if (this._updatingUi)
                 return;
-            if (state) {
-                this._settings.set_boolean('keep-on', true);
-                this._lastConfigMtime = writeSharedConfig({
-                    bg_guard_enabled: true,
-                    keep_on: true,
-                    desired_on: true,
-                });
-            } else {
-                this._lastConfigMtime = writeSharedConfig({bg_guard_enabled: false});
-            }
             setSystemdServiceAsync(state, (ok, msg) => {
                 if (!ok) {
                     this._updatingUi = true;
                     this._bgServiceItem.setToggleState(!state);
                     this._updatingUi = false;
                     Main.notify('Anivia KM180 Light', msg);
-                } else if (state) {
+                    return;
+                }
+                if (state) {
+                    this._syncingFromConfig = true;
+                    this._settings.set_boolean('keep-on', true);
+                    this._syncingFromConfig = false;
+                    this._updatingUi = true;
+                    this._guardItem.setToggleState(true);
+                    this._updatingUi = false;
+                    this._lastConfigRaw = writeSharedConfig({
+                        bg_guard_enabled: true,
+                        keep_on: true,
+                        desired_on: true,
+                    });
                     this.setSelectedState(true);
+                } else {
+                    this._lastConfigRaw = writeSharedConfig({bg_guard_enabled: false});
                 }
             });
         });
@@ -137,8 +143,10 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
                 this._updatingUi = false;
                 return;
             }
+            this._syncingFromConfig = true;
             this._settings.set_boolean('turn-on-startup', state);
-            this._lastConfigMtime = writeSharedConfig({
+            this._syncingFromConfig = false;
+            this._lastConfigRaw = writeSharedConfig({
                 autostart_enabled: state,
                 turn_on_startup: state,
             });
@@ -170,33 +178,47 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
 
         this.connect('clicked', () => this.toggleSelected());
 
-        // Bind GSettings changes -> UI + shared config.json
+        // Bind GSettings changes -> UI + shared config.json (skip ping-pong when pulling from config.json)
         this._settingsSignalIds = [
             this._settings.connect('changed::keep-on', () => {
                 const keepOn = this._settings.get_boolean('keep-on');
                 this._updatingUi = true;
                 this._guardItem.setToggleState(keepOn);
                 this._updatingUi = false;
+                if (!this._syncingFromConfig) {
+                    this._lastConfigRaw = writeSharedConfig({
+                        keep_on: keepOn,
+                        ...(keepOn ? {desired_on: true} : {}),
+                    });
+                }
             }),
             this._settings.connect('changed::selected-usb-ids', () => {
-                this._lastConfigMtime = writeSharedConfig({
-                    selected_usb_ids: this._settings.get_strv('selected-usb-ids'),
-                });
+                if (!this._syncingFromConfig) {
+                    this._lastConfigRaw = writeSharedConfig({
+                        selected_usb_ids: this._settings.get_strv('selected-usb-ids'),
+                    });
+                }
                 this.syncDevices(true);
             }),
             this._settings.connect('changed::poll-interval-ms', () => {
-                this._lastConfigMtime = writeSharedConfig({
-                    poll_interval_ms: this._settings.get_int('poll-interval-ms'),
-                });
+                if (!this._syncingFromConfig) {
+                    this._lastConfigRaw = writeSharedConfig({
+                        poll_interval_ms: this._settings.get_int('poll-interval-ms'),
+                    });
+                }
             }),
             this._settings.connect('changed::show-indicator', () => {
-                this._lastConfigMtime = writeSharedConfig({
-                    show_indicator: this._settings.get_int('show-indicator'),
-                });
+                if (!this._syncingFromConfig) {
+                    this._lastConfigRaw = writeSharedConfig({
+                        show_indicator: this._settings.get_int('show-indicator'),
+                    });
+                }
             }),
             this._settings.connect('changed::turn-on-startup', () => {
                 const startup = this._settings.get_boolean('turn-on-startup');
-                this._lastConfigMtime = writeSharedConfig({turn_on_startup: startup});
+                if (!this._syncingFromConfig) {
+                    this._lastConfigRaw = writeSharedConfig({turn_on_startup: startup});
+                }
             }),
         ];
 
@@ -247,50 +269,67 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
     }
 
     _syncFromSharedConfig(force = false) {
-        const mtime = getSharedConfigMtime();
-        if (mtime === 0 || (!force && mtime <= this._lastConfigMtime))
+        const raw = getSharedConfigRaw();
+        if (!raw || (!force && raw === this._lastConfigRaw))
             return;
-        this._lastConfigMtime = mtime;
+        this._lastConfigRaw = raw;
 
-        const cfg = readSharedConfig();
-        if (typeof cfg.keep_on === 'boolean') {
-            if (this._settings.get_boolean('keep-on') !== cfg.keep_on) {
-                this._updatingUi = true;
-                this._settings.set_boolean('keep-on', cfg.keep_on);
+        let cfg;
+        try {
+            cfg = JSON.parse(raw);
+            if (!cfg || typeof cfg !== 'object')
+                return;
+        } catch {
+            return;
+        }
+
+        this._syncingFromConfig = true;
+        this._updatingUi = true;
+        try {
+            if (typeof cfg.keep_on === 'boolean') {
+                if (this._settings.get_boolean('keep-on') !== cfg.keep_on)
+                    this._settings.set_boolean('keep-on', cfg.keep_on);
                 this._guardItem.setToggleState(cfg.keep_on);
-                this._updatingUi = false;
             }
+            if (typeof cfg.turn_on_startup === 'boolean') {
+                if (this._settings.get_boolean('turn-on-startup') !== cfg.turn_on_startup)
+                    this._settings.set_boolean('turn-on-startup', cfg.turn_on_startup);
+            }
+            if (typeof cfg.autostart_enabled === 'boolean')
+                this._autostartItem.setToggleState(cfg.autostart_enabled);
+            if (typeof cfg.bg_guard_enabled === 'boolean' && this._bgServiceItem.visible)
+                this._bgServiceItem.setToggleState(cfg.bg_guard_enabled);
+            if (typeof cfg.poll_interval_ms === 'number') {
+                const clamped = Math.min(5000, Math.max(200, Math.round(cfg.poll_interval_ms)));
+                if (this._settings.get_int('poll-interval-ms') !== clamped)
+                    this._settings.set_int('poll-interval-ms', clamped);
+            }
+            if (typeof cfg.show_indicator === 'number') {
+                const clamped = Math.min(2, Math.max(0, Math.round(cfg.show_indicator)));
+                if (this._settings.get_int('show-indicator') !== clamped)
+                    this._settings.set_int('show-indicator', clamped);
+            }
+            if (Array.isArray(cfg.disabled_usb_ids)) {
+                this._disabledIds = new Set(
+                    cfg.disabled_usb_ids.filter(x => typeof x === 'string').map(x => x.toLowerCase())
+                );
+            }
+            if (Array.isArray(cfg.selected_usb_ids)) {
+                const incoming = cfg.selected_usb_ids
+                    .filter(x => typeof x === 'string')
+                    .map(x => x.toLowerCase())
+                    .sort();
+                const existing = this._settings.get_strv('selected-usb-ids')
+                    .map(x => x.toLowerCase())
+                    .sort();
+                if (incoming.join(',') !== existing.join(','))
+                    this._settings.set_strv('selected-usb-ids', incoming);
+            }
+        } finally {
+            this._updatingUi = false;
+            this._syncingFromConfig = false;
         }
-        if (typeof cfg.turn_on_startup === 'boolean') {
-            if (this._settings.get_boolean('turn-on-startup') !== cfg.turn_on_startup)
-                this._settings.set_boolean('turn-on-startup', cfg.turn_on_startup);
-        }
-        if (typeof cfg.poll_interval_ms === 'number') {
-            const clamped = Math.min(5000, Math.max(200, Math.round(cfg.poll_interval_ms)));
-            if (this._settings.get_int('poll-interval-ms') !== clamped)
-                this._settings.set_int('poll-interval-ms', clamped);
-        }
-        if (typeof cfg.show_indicator === 'number') {
-            const clamped = Math.min(2, Math.max(0, Math.round(cfg.show_indicator)));
-            if (this._settings.get_int('show-indicator') !== clamped)
-                this._settings.set_int('show-indicator', clamped);
-        }
-        if (Array.isArray(cfg.disabled_usb_ids)) {
-            this._disabledIds = new Set(
-                cfg.disabled_usb_ids.filter(x => typeof x === 'string').map(x => x.toLowerCase())
-            );
-        }
-        if (Array.isArray(cfg.selected_usb_ids)) {
-            const incoming = cfg.selected_usb_ids
-                .filter(x => typeof x === 'string')
-                .map(x => x.toLowerCase())
-                .sort();
-            const existing = this._settings.get_strv('selected-usb-ids')
-                .map(x => x.toLowerCase())
-                .sort();
-            if (incoming.join(',') !== existing.join(','))
-                this._settings.set_strv('selected-usb-ids', incoming);
-        }
+        this._refreshServiceAndAutostartSwitches();
     }
 
     _launchDesktopApp() {
@@ -332,14 +371,19 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
     setSelectedState(wantOn) {
         if (wantOn) {
             this._disabledIds.clear();
-            this._lastConfigMtime = writeSharedConfig({
+            this._lastConfigRaw = writeSharedConfig({
                 desired_on: true,
                 disabled_usb_ids: [],
             });
         } else {
+            this._syncingFromConfig = true;
             if (this._settings.get_boolean('keep-on'))
                 this._settings.set_boolean('keep-on', false);
-            this._lastConfigMtime = writeSharedConfig({
+            this._syncingFromConfig = false;
+            this._updatingUi = true;
+            this._guardItem.setToggleState(false);
+            this._updatingUi = false;
+            this._lastConfigRaw = writeSharedConfig({
                 desired_on: false,
                 keep_on: false,
             });
@@ -440,7 +484,7 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
 
                 if (state) {
                     this._disabledIds.delete(dev.key);
-                    this._lastConfigMtime = writeSharedConfig({
+                    this._lastConfigRaw = writeSharedConfig({
                         desired_on: true,
                         disabled_usb_ids: [...this._disabledIds].sort(),
                     });
@@ -449,10 +493,16 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
                     const targetKeys = this._getSelectedDevices().map(t => t.key);
                     const allDisabled =
                         targetKeys.length > 0 && targetKeys.every(k => this._disabledIds.has(k));
-                    if (allDisabled && this._settings.get_boolean('keep-on'))
+                    if (allDisabled && this._settings.get_boolean('keep-on')) {
+                        this._syncingFromConfig = true;
                         this._settings.set_boolean('keep-on', false);
+                        this._syncingFromConfig = false;
+                        this._updatingUi = true;
+                        this._guardItem.setToggleState(false);
+                        this._updatingUi = false;
+                    }
 
-                    this._lastConfigMtime = writeSharedConfig({
+                    this._lastConfigRaw = writeSharedConfig({
                         disabled_usb_ids: [...this._disabledIds].sort(),
                         ...(allDisabled ? {desired_on: false, keep_on: false} : {}),
                     });
