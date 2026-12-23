@@ -1,0 +1,24 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+
+# Build & packaging outputs
+*.snap
+*.deb
+*.AppImage
+AppDir/
+deb_package/
+dist/
+build/
+parts/
+prime/
+stage/
+
+# OS / Editor
+.DS_Store
+*.swp
+.vscode/
+.idea/

@@ -1,0 +1,77 @@
+name: anivia-km180-light
+base: core24
+version: '1.0.0'
+title: Anivia KM180 Light
+summary: Turn on and keep on the Anivia KM180 keyboard backlight on Wayland & X11
+description: |
+  Anivia KM180 Light is a modern native GTK4 & Libadwaita application for
+  turning on and keeping on the keyboard backlight of the Anivia KM180 (and
+  similar Scroll Lock–backlit USB keyboards) on Linux without root privileges.
+
+  Many budget RGB backlit keyboards wire their hardware light toggle to the
+  USB Scroll Lock LED. On Linux—especially GNOME Wayland—pressing Scroll Lock
+  often does not activate the LED, and pressing Caps Lock or Num Lock can
+  reset it back to off.
+
+  Features:
+  - One-click glowing power toggle and Turn On / Turn Off controls (Ctrl+T)
+  - Works natively on Wayland and X11 via systemd-logind D-Bus (no sudo needed)
+  - Automatic Wayland Guard to restore the light after Caps Lock, Num Lock, or USB replug
+  - Per-keyboard discovery with USB VID:PID, live ON/OFF badges, and individual switches
+  - Login autostart toggle and full CLI support (on, off, toggle, status, watch)
+  - Automatic System, Light, and Dark Libadwaita themes
+
+license: MIT
+source-code: https://github.com/Grouvya/AniviaKM180Light
+website: https://github.com/Grouvya/AniviaKM180Light
+issues: https://github.com/Grouvya/AniviaKM180Light/issues
+contact: https://github.com/Grouvya/AniviaKM180Light/issues
+donation: https://revolut.me/grouvya
+icon: snap/gui/anivia-km180-light.png
+
+grade: stable
+confinement: strict
+
+platforms:
+  amd64:
+
+plugs:
+  dot-config-autostart:
+    interface: personal-files
+    write:
+      - $HOME/.config/autostart
+
+apps:
+  anivia-km180-light:
+    command: bin/anivia-km180-light
+    desktop: usr/share/applications/anivia-km180-light.desktop
+    extensions: [gnome]
+    plugs:
+      - home
+      - hardware-observe
+      - login-session-observe
+      - login-session-control
+      - dot-config-autostart
+    environment:
+      PYTHONPATH: $SNAP/usr/lib/python3/dist-packages:$SNAP/lib/anivia-km180-light:$PYTHONPATH
+
+parts:
+  anivia-km180-light:
+    plugin: nil
+    source: .
+    stage-packages:
+      - python3-gi
+      - python3-gi-cairo
+    override-build: |
+      install -Dm755 km180_light.py "$CRAFT_PART_INSTALL/lib/anivia-km180-light/km180_light.py"
+      install -Dm644 icon.svg "$CRAFT_PART_INSTALL/lib/anivia-km180-light/icon.svg"
+      install -Dm644 icon.png "$CRAFT_PART_INSTALL/lib/anivia-km180-light/icon.png"
+      install -Dm644 snap/gui/anivia-km180-light.desktop "$CRAFT_PART_INSTALL/usr/share/applications/anivia-km180-light.desktop"
+      install -Dm644 snap/gui/anivia-km180-light.png "$CRAFT_PART_INSTALL/usr/share/icons/hicolor/256x256/apps/anivia-km180-light.png"
+      install -Dm644 icon.svg "$CRAFT_PART_INSTALL/usr/share/icons/hicolor/scalable/apps/anivia-km180-light.svg"
+      mkdir -p "$CRAFT_PART_INSTALL/bin"
+      cat <<'EOF' > "$CRAFT_PART_INSTALL/bin/anivia-km180-light"
+      #!/bin/sh
+      exec python3 "$SNAP/lib/anivia-km180-light/km180_light.py" "$@"
+      EOF
+      chmod 755 "$CRAFT_PART_INSTALL/bin/anivia-km180-light"

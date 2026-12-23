@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Anivia KM180 Light
+Comment=Turn on and control the Anivia KM180 keyboard backlight
+Exec=/mnt/sda1/Development/AniviaKM180Light/km180_light.py gui
+Icon=/mnt/sda1/Development/AniviaKM180Light/icon.svg
+Terminal=false
+Type=Application
+Categories=Settings;HardwareSettings;
+Keywords=anivia;km180;keyboard;light;backlight;rgb;led;scrolllock;
+StartupWMClass=anivia-km180-light
