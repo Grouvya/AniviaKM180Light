@@ -29,15 +29,16 @@ from pathlib import Path
 
 APP_ID = "dev.grouvya.AniviaKM180Light"
 APP_NAME = "Anivia KM180 Light"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 ICON_PATH = SCRIPT_DIR / "icon.svg"
 
 LEDS_DIR = Path("/sys/class/leds")
+IS_SNAP = os.environ.get("SNAP_NAME") == "anivia-km180-light"
 REAL_HOME = Path(os.environ.get("SNAP_REAL_HOME") or Path.home())
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or (REAL_HOME / ".config"))
-if os.environ.get("SNAP"):
-    # Inside Snap confinement, XDG_CONFIG_HOME points into ~/snap/<name>/current/.config,
+if IS_SNAP:
+    # Inside our own Snap confinement, XDG_CONFIG_HOME points into ~/snap/<name>/current/.config,
     # while dot-config-autostart grants access to the real ~/.config/autostart.
     REAL_CONFIG = REAL_HOME / ".config"
 else:
@@ -257,7 +258,52 @@ def load_config() -> dict:
     return {}
 
 
-def save_config(data: dict) -> None:
+GNOME_EXT_SCHEMA_ID = "org.gnome.shell.extensions.anivia-km180-light"
+GNOME_EXT_SCHEMAS_DIR = REAL_HOME / ".local" / "share" / "gnome-shell" / "extensions" / "anivia-km180-light@grouvya.dev" / "schemas"
+
+
+def _sync_to_gnome_gsettings(data: dict) -> None:
+    """Mirror shared config into the GNOME extension GSettings schema if installed."""
+    if IS_SNAP or not (GNOME_EXT_SCHEMAS_DIR / "gschemas.compiled").is_file():
+        return
+    try:
+        from gi.repository import Gio  # type: ignore
+
+        source = Gio.SettingsSchemaSource.new_from_directory(
+            str(GNOME_EXT_SCHEMAS_DIR),
+            Gio.SettingsSchemaSource.get_default(),
+            False,
+        )
+        if source is None:
+            return
+        schema = source.lookup(GNOME_EXT_SCHEMA_ID, True)
+        if schema is None:
+            return
+        gs = Gio.Settings.new_full(schema, None, None)
+
+        if isinstance(data.get("keep_on"), bool) and gs.get_boolean("keep-on") != data["keep_on"]:
+            gs.set_boolean("keep-on", data["keep_on"])
+        if isinstance(data.get("turn_on_startup"), bool) and gs.get_boolean("turn-on-startup") != data["turn_on_startup"]:
+            gs.set_boolean("turn-on-startup", data["turn_on_startup"])
+        if isinstance(data.get("poll_interval_ms"), (int, float)):
+            val = max(200, min(5000, int(round(data["poll_interval_ms"]))))
+            if gs.get_int("poll-interval-ms") != val:
+                gs.set_int("poll-interval-ms", val)
+        if isinstance(data.get("show_indicator"), (int, float)):
+            val = max(0, min(2, int(round(data["show_indicator"]))))
+            if gs.get_int("show-indicator") != val:
+                gs.set_int("show-indicator", val)
+        if isinstance(data.get("selected_usb_ids"), list):
+            clean = sorted({str(x).lower() for x in data["selected_usb_ids"] if x})
+            existing = sorted({str(x).lower() for x in gs.get_strv("selected-usb-ids") if x})
+            if clean != existing:
+                gs.set_strv("selected-usb-ids", clean)
+        Gio.Settings.sync()
+    except Exception:
+        pass
+
+
+def save_config(data: dict, sync_gsettings: bool = True) -> None:
     """Atomically write shared config so GUI, CLI, watch daemon, and GNOME extension stay in sync."""
     target = _config_path_writable()
     payload = dict(data)
@@ -278,6 +324,9 @@ def save_config(data: dict) -> None:
             raise
     except OSError:
         target.write_text(raw, encoding="utf-8")
+
+    if sync_gsettings:
+        _sync_to_gnome_gsettings(payload)
 
 
 def filter_devices(
@@ -525,7 +574,7 @@ class LogindController:
             except Exception:
                 pass
 
-        if os.environ.get("SNAP"):
+        if IS_SNAP:
             return (
                 False,
                 "Snap permission denied. Run: sudo snap connect anivia-km180-light:login-session-control && sudo snap connect anivia-km180-light:hardware-observe",
@@ -539,7 +588,7 @@ class LogindController:
 
 def _get_exec_command(subcommand: str, device_filter: str | None = None) -> list[str]:
     """Return the best command vector for autostart / systemd entries."""
-    if os.environ.get("SNAP"):
+    if IS_SNAP:
         cmd = ["anivia-km180-light"]
     elif Path("/usr/bin/anivia-km180-light").is_file() and str(Path(__file__).resolve()).startswith("/usr/lib/"):
         cmd = ["/usr/bin/anivia-km180-light"]
@@ -571,7 +620,7 @@ def set_autostart(enabled: bool, device_filter: str | None = None) -> tuple[bool
         exec_line = " ".join(shlex.quote(p) for p in cmd_parts)
 
         icon_value = "anivia-km180-light"
-        if not os.environ.get("SNAP") and not str(Path(__file__).resolve()).startswith("/usr/lib/"):
+        if not IS_SNAP and not str(Path(__file__).resolve()).startswith("/usr/lib/"):
             icon_value = str(ICON_PATH) if ICON_PATH.is_file() else "input-keyboard"
 
         desktop_content = (
@@ -588,13 +637,13 @@ def set_autostart(enabled: bool, device_filter: str | None = None) -> tuple[bool
         AUTOSTART_FILE.write_text(desktop_content, encoding="utf-8")
         return (True, "Autostart enabled for login.")
     except OSError as exc:
-        if os.environ.get("SNAP"):
+        if IS_SNAP:
             return (False, "Connect autostart plug: sudo snap connect anivia-km180-light:dot-config-autostart")
         return (False, f"Could not write autostart entry: {exc}")
 
 
 def can_manage_systemd_user() -> bool:
-    if os.environ.get("SNAP") or not shutil.which("systemctl"):
+    if IS_SNAP or not shutil.which("systemctl"):
         return False
     try:
         proc = subprocess.run(
@@ -610,7 +659,7 @@ def can_manage_systemd_user() -> bool:
 
 def is_background_guard_active() -> bool:
     """Return True if the systemd user background guard service is running."""
-    if os.environ.get("SNAP") or not shutil.which("systemctl"):
+    if IS_SNAP or not shutil.which("systemctl"):
         return False
     try:
         proc = subprocess.run(
@@ -626,7 +675,7 @@ def is_background_guard_active() -> bool:
 
 def set_background_guard(enabled: bool) -> tuple[bool, str]:
     """Enable/start or stop/disable the systemd --user background Wayland guard."""
-    if os.environ.get("SNAP") or not shutil.which("systemctl"):
+    if IS_SNAP or not shutil.which("systemctl"):
         return (False, "Systemd user services are unavailable inside Snap; use the GNOME extension or in-app guard.")
 
     if not enabled:
@@ -763,6 +812,13 @@ def cmd_watch(
     try:
         while not stop:
             cfg = load_config()
+            # Respect dynamic guard interval from shared config (synced with GUI & GNOME extension)
+            cfg_interval_ms = cfg.get("poll_interval_ms")
+            sleep_sec = (
+                max(0.2, min(5.0, float(cfg_interval_ms) / 1000.0))
+                if isinstance(cfg_interval_ms, (int, float))
+                else interval
+            )
             # Respect explicit OFF / paused guard from GUI, CLI, or GNOME extension!
             guard_active = bool(cfg.get("keep_on", True)) and bool(cfg.get("desired_on", True))
             if guard_active:
@@ -784,7 +840,7 @@ def cmd_watch(
                                 f"Restored ON: {dev.led_name} ({dev.display_name} [{dev.usb_id or 'local'}]) via {detail}",
                                 flush=True,
                             )
-            time.sleep(interval)
+            time.sleep(sleep_sec)
     finally:
         try:
             lock_fh.close()
@@ -813,6 +869,8 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self._last_cfg_mtime = config_mtime()
             self.keep_on = bool(self.config.get("keep_on", False))
             self.desired_on = bool(self.config.get("desired_on", True))
+            self.poll_interval_ms = max(200, min(5000, int(self.config.get("poll_interval_ms", 500))))
+            self.show_indicator = max(0, min(2, int(self.config.get("show_indicator", 0))))
             self.selected_ids: set[str] = {
                 x.lower() for x in self.config.get("selected_usb_ids", []) if isinstance(x, str)
             }
@@ -822,11 +880,14 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self._updating_ui = False
             self._device_rows: list[tuple[KeyboardLED, Gtk.Switch, Gtk.CheckButton, Gtk.Label]] = []
             self._systemd_supported = can_manage_systemd_user()
+            self._gnome_ext_installed = (GNOME_EXT_SCHEMAS_DIR / "gschemas.compiled").is_file()
+            self._poll_source_id = 0
+            self._service_sync_tick = 0
 
             self._install_actions()
             self._build_ui()
             self._refresh_devices()
-            GLib.timeout_add(450, self._poll_tick)
+            self._restart_poll_timer()
 
         def _install_actions(self) -> None:
             toggle_act = Gio.SimpleAction.new("toggle", None)
@@ -955,6 +1016,35 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self.autostart_row.connect("notify::active", self._on_autostart_changed)
             guard_group.add(self.autostart_row)
 
+            self.interval_row = Adw.SpinRow(
+                title="Guard Check Interval (ms)",
+                subtitle="How often to check if Wayland reset Scroll Lock (synced with GNOME extension)",
+                adjustment=Gtk.Adjustment(
+                    lower=200,
+                    upper=5000,
+                    step_increment=100,
+                    page_increment=500,
+                    value=self.poll_interval_ms,
+                ),
+            )
+            self.interval_row.connect("notify::value", self._on_interval_changed)
+            guard_group.add(self.interval_row)
+
+            indicator_model = Gtk.StringList.new([
+                "Always Show",
+                "Show Only When Light is ON",
+                "Hide Top Bar Icon",
+            ])
+            self.indicator_row = Adw.ComboRow(
+                title="GNOME Top Bar Icon",
+                subtitle="Synced with the Anivia KM180 Light GNOME Shell extension",
+                model=indicator_model,
+                selected=self.show_indicator,
+            )
+            self.indicator_row.set_visible(self._gnome_ext_installed)
+            self.indicator_row.connect("notify::selected", self._on_indicator_changed)
+            guard_group.add(self.indicator_row)
+
             content.append(guard_group)
 
             # Detected Keyboards Group
@@ -979,9 +1069,20 @@ def create_main_window(app: object, controller: LogindController) -> object:
             toast.set_timeout(timeout)
             self.toast_overlay.add_toast(toast)
 
+        def _restart_poll_timer(self) -> None:
+            if self._poll_source_id:
+                GLib.Source.remove(self._poll_source_id)
+                self._poll_source_id = 0
+            self._poll_source_id = GLib.timeout_add(self.poll_interval_ms, self._poll_tick)
+
         def _save_state(self) -> None:
             self.config["desired_on"] = self.desired_on
             self.config["keep_on"] = self.keep_on
+            self.config["bg_guard_enabled"] = self.bg_guard_row.get_active() if self._systemd_supported else False
+            self.config["autostart_enabled"] = self.autostart_row.get_active()
+            self.config["turn_on_startup"] = self.autostart_row.get_active()
+            self.config["poll_interval_ms"] = self.poll_interval_ms
+            self.config["show_indicator"] = self.show_indicator
             self.config["selected_usb_ids"] = sorted(self.selected_ids)
             self.config["disabled_usb_ids"] = sorted(self.disabled_ids)
             save_config(self.config)
@@ -999,6 +1100,10 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self.config = cfg
             self.keep_on = bool(cfg.get("keep_on", self.keep_on))
             self.desired_on = bool(cfg.get("desired_on", self.desired_on))
+            new_interval = max(200, min(5000, int(cfg.get("poll_interval_ms", self.poll_interval_ms))))
+            interval_changed = new_interval != self.poll_interval_ms
+            self.poll_interval_ms = new_interval
+            self.show_indicator = max(0, min(2, int(cfg.get("show_indicator", self.show_indicator))))
             self.selected_ids = {
                 x.lower() for x in cfg.get("selected_usb_ids", []) if isinstance(x, str)
             }
@@ -1007,11 +1112,33 @@ def create_main_window(app: object, controller: LogindController) -> object:
             }
             self._updating_ui = True
             self.keep_on_row.set_active(self.keep_on)
+            self.autostart_row.set_active(is_autostart_enabled())
+            if self._systemd_supported:
+                self.bg_guard_row.set_active(is_background_guard_active())
+            if int(round(self.interval_row.get_value())) != self.poll_interval_ms:
+                self.interval_row.set_value(self.poll_interval_ms)
+            if self.indicator_row.get_selected() != self.show_indicator:
+                self.indicator_row.set_selected(self.show_indicator)
             for dev, _sw, check, _badge in self._device_rows:
                 wanted = (not self.selected_ids) or (dev.key in self.selected_ids)
                 if check.get_active() != wanted:
                     check.set_active(wanted)
             self._updating_ui = False
+            if interval_changed:
+                self._restart_poll_timer()
+
+        def _on_interval_changed(self, row: Adw.SpinRow, _pspec: object) -> None:
+            if self._updating_ui:
+                return
+            self.poll_interval_ms = max(200, min(5000, int(round(row.get_value()))))
+            self._save_state()
+            self._restart_poll_timer()
+
+        def _on_indicator_changed(self, row: Adw.ComboRow, _pspec: object) -> None:
+            if self._updating_ui:
+                return
+            self.show_indicator = max(0, min(2, int(row.get_selected())))
+            self._save_state()
 
         def _on_bg_guard_changed(self, row: Adw.SwitchRow, _pspec: object) -> None:
             if self._updating_ui:
@@ -1057,6 +1184,8 @@ def create_main_window(app: object, controller: LogindController) -> object:
                 self._updating_ui = True
                 row.set_active(not enabled)
                 self._updating_ui = False
+            else:
+                self._save_state()
             self._toast(msg, timeout=3)
 
         def _clear_list_box(self) -> None:
@@ -1256,6 +1385,18 @@ def create_main_window(app: object, controller: LogindController) -> object:
         def _poll_tick(self) -> bool:
             self._sync_external_config()
 
+            self._service_sync_tick = (self._service_sync_tick + 1) % 6
+            if self._service_sync_tick == 0:
+                self._updating_ui = True
+                auto_on = is_autostart_enabled()
+                if self.autostart_row.get_active() != auto_on:
+                    self.autostart_row.set_active(auto_on)
+                if self._systemd_supported:
+                    svc_on = is_background_guard_active()
+                    if self.bg_guard_row.get_active() != svc_on:
+                        self.bg_guard_row.set_active(svc_on)
+                self._updating_ui = False
+
             live = discover_keyboards()
             live_names = [d.led_name for d in live]
             shown_names = [d.led_name for d, _, _, _ in self._device_rows]
@@ -1332,10 +1473,9 @@ def run_gui(controller: LogindController) -> int:
                 ]:
                     if candidate.exists():
                         theme.add_search_path(str(candidate))
-                snap_dir = os.environ.get("SNAP")
-                if snap_dir:
+                if IS_SNAP and os.environ.get("SNAP"):
                     for sub in ("usr/share/icons", "meta/gui"):
-                        p = Path(snap_dir) / sub
+                        p = Path(os.environ["SNAP"]) / sub
                         if p.exists():
                             theme.add_search_path(str(p))
 
@@ -1421,10 +1561,20 @@ def main(argv: list[str] | None = None) -> int:
         )
     if cmd == "autostart-on":
         ok, msg = set_autostart(True, device_filter=args.device)
+        if ok:
+            cfg = load_config()
+            cfg["autostart_enabled"] = True
+            cfg["turn_on_startup"] = True
+            save_config(cfg)
         print(msg)
         return 0 if ok else 1
     if cmd == "autostart-off":
         ok, msg = set_autostart(False)
+        if ok:
+            cfg = load_config()
+            cfg["autostart_enabled"] = False
+            cfg["turn_on_startup"] = False
+            save_config(cfg)
         print(msg)
         return 0 if ok else 1
     if cmd == "gui":

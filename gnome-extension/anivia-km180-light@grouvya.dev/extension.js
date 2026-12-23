@@ -9,355 +9,25 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-const LEDS_DIR = '/sys/class/leds';
-const LOGIND_BUS = 'org.freedesktop.login1';
-const LOGIND_MANAGER_PATH = '/org/freedesktop/login1';
-const LOGIND_MANAGER_IFACE = 'org.freedesktop.login1.Manager';
-const LOGIND_SESSION_IFACE = 'org.freedesktop.login1.Session';
+import {
+    LOGIND_BUS,
+    LOGIND_MANAGER_IFACE,
+    LOGIND_MANAGER_PATH,
+    LogindLedController,
+    checkSystemdServiceAsync,
+    discoverKeyboards,
+    getConfigDir,
+    getSharedConfigMtime,
+    isAutostartEnabled,
+    readSharedConfig,
+    resolveAppExecutable,
+    setAutostart,
+    setSystemdServiceAsync,
+    writeSharedConfig,
+} from './shared.js';
 
-const SHOW_ALWAYS = 0;
 const SHOW_ONLY_ON = 1;
 const SHOW_NEVER = 2;
-
-const DECODER = new TextDecoder('utf-8');
-const ENCODER = new TextEncoder();
-
-function getSharedConfigPath() {
-    return GLib.build_filenamev([
-        GLib.get_user_config_dir(),
-        'anivia-km180-light',
-        'config.json',
-    ]);
-}
-
-function getSharedConfigMtime() {
-    try {
-        const file = Gio.File.new_for_path(getSharedConfigPath());
-        const info = file.query_info(
-            'time::modified,time::modified-usec',
-            Gio.FileQueryInfoFlags.NONE,
-            null
-        );
-        return (
-            info.get_attribute_uint64('time::modified') * 1e6 +
-            info.get_attribute_uint32('time::modified-usec')
-        );
-    } catch {
-        return 0;
-    }
-}
-
-function readSharedConfig() {
-    try {
-        const file = Gio.File.new_for_path(getSharedConfigPath());
-        const [ok, bytes] = file.load_contents(null);
-        if (ok) {
-            const parsed = JSON.parse(DECODER.decode(bytes));
-            if (parsed && typeof parsed === 'object')
-                return parsed;
-        }
-    } catch {
-        // Missing or unreadable config
-    }
-    return {};
-}
-
-function writeSharedConfig(patch) {
-    try {
-        const path = getSharedConfigPath();
-        const dir = GLib.path_get_dirname(path);
-        GLib.mkdir_with_parents(dir, 0o755);
-
-        const current = readSharedConfig();
-        const next = {
-            ...current,
-            ...patch,
-            updated_at: Math.round(Date.now()) / 1000,
-        };
-        const data = ENCODER.encode(`${JSON.stringify(next, null, 2)}\n`);
-        const file = Gio.File.new_for_path(path);
-        file.replace_contents(
-            data,
-            null,
-            false,
-            Gio.FileCreateFlags.REPLACE_DESTINATION,
-            null
-        );
-        return getSharedConfigMtime();
-    } catch {
-        return 0;
-    }
-}
-
-function readTextFile(path) {
-    try {
-        const file = Gio.File.new_for_path(path);
-        const [ok, bytes] = file.load_contents(null);
-        if (ok)
-            return DECODER.decode(bytes).trim();
-    } catch {
-        // Ignore unreadable sysfs attributes
-    }
-    return '';
-}
-
-function readIntFile(path, fallback = 0) {
-    const val = parseInt(readTextFile(path), 10);
-    return Number.isNaN(val) ? fallback : val;
-}
-
-function resolveRealPath(path) {
-    try {
-        let current = path;
-        const visited = new Set();
-        while (!visited.has(current)) {
-            visited.add(current);
-            const file = Gio.File.new_for_path(current);
-            const info = file.query_info(
-                'standard::is-symlink,standard::symlink-target',
-                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
-                null
-            );
-            if (!info.get_is_symlink())
-                break;
-            const target = info.get_symlink_target();
-            if (target.startsWith('/')) {
-                current = target;
-            } else {
-                const parent = GLib.path_get_dirname(current);
-                current = GLib.canonicalize_filename(target, parent);
-            }
-        }
-        return GLib.canonicalize_filename(current, '/');
-    } catch {
-        return path;
-    }
-}
-
-function findUsbInfo(resolvedLedPath) {
-    let dir = GLib.path_get_dirname(resolvedLedPath);
-    for (let i = 0; i < 10 && dir && dir !== '/'; i++) {
-        const vid = readTextFile(`${dir}/idVendor`).toLowerCase();
-        const pid = readTextFile(`${dir}/idProduct`).toLowerCase();
-        if (vid && pid) {
-            return {
-                usbId: `${vid}:${pid}`,
-                manufacturer: readTextFile(`${dir}/manufacturer`),
-                product: readTextFile(`${dir}/product`),
-            };
-        }
-        dir = GLib.path_get_dirname(dir);
-    }
-    return {usbId: '', manufacturer: '', product: ''};
-}
-
-function discoverKeyboards() {
-    const devices = [];
-    try {
-        const dir = Gio.File.new_for_path(LEDS_DIR);
-        const enumerator = dir.enumerate_children(
-            'standard::name',
-            Gio.FileQueryInfoFlags.NONE,
-            null
-        );
-        let info;
-        while ((info = enumerator.next_file(null)) !== null) {
-            const ledName = info.get_name();
-            if (!ledName.endsWith('::scrolllock'))
-                continue;
-            const sysfsPath = `${LEDS_DIR}/${ledName}`;
-            const resolved = resolveRealPath(sysfsPath);
-            const inputName = readTextFile(`${GLib.path_get_dirname(resolved)}/name`);
-            const {usbId, manufacturer, product} = findUsbInfo(resolved);
-            const brightness = readIntFile(`${sysfsPath}/brightness`, 0);
-            const maxBrightness = Math.max(1, readIntFile(`${sysfsPath}/max_brightness`, 1));
-
-            const parts = [manufacturer, product].map(s => s.trim()).filter(Boolean);
-            let displayName = '';
-            if (parts.length === 2 && parts[0].toLowerCase() === parts[1].toLowerCase())
-                displayName = parts[0];
-            else if (parts.length > 0)
-                displayName = parts.join(' ');
-            else
-                displayName = inputName || ledName;
-
-            devices.push({
-                ledName,
-                sysfsPath,
-                usbId,
-                key: (usbId || ledName).toLowerCase(),
-                displayName,
-                brightness,
-                maxBrightness,
-                isOn: brightness > 0,
-            });
-        }
-        enumerator.close(null);
-    } catch {
-        // /sys/class/leds unavailable
-    }
-
-    devices.sort((a, b) => a.ledName.localeCompare(b.ledName));
-    return devices;
-}
-
-class LogindLedController {
-    constructor() {
-        this._sessionPath = null;
-        this._resolvingSession = false;
-        this._destroyed = false;
-        this._resolveSessionPath();
-    }
-
-    _getSessionProp(objPath, propName, callback) {
-        Gio.DBus.system.call(
-            LOGIND_BUS,
-            objPath,
-            'org.freedesktop.DBus.Properties',
-            'Get',
-            new GLib.Variant('(ss)', [LOGIND_SESSION_IFACE, propName]),
-            GLib.VariantType.new('(v)'),
-            Gio.DBusCallFlags.NONE,
-            2000,
-            null,
-            (conn, res) => {
-                if (this._destroyed)
-                    return;
-                try {
-                    const reply = conn.call_finish(res);
-                    callback(reply.deepUnpack()[0].deepUnpack());
-                } catch {
-                    callback(null);
-                }
-            }
-        );
-    }
-
-    _resolveSessionPath() {
-        if (this._resolvingSession || this._destroyed)
-            return;
-        this._resolvingSession = true;
-
-        const currentUser = GLib.get_user_name();
-        Gio.DBus.system.call(
-            LOGIND_BUS,
-            LOGIND_MANAGER_PATH,
-            LOGIND_MANAGER_IFACE,
-            'ListSessions',
-            null,
-            GLib.VariantType.new('(a(susso))'),
-            Gio.DBusCallFlags.NONE,
-            2500,
-            null,
-            (conn, res) => {
-                if (this._destroyed)
-                    return;
-                try {
-                    const reply = conn.call_finish(res);
-                    const [sessions] = reply.deepUnpack();
-                    const seated = sessions.filter(
-                        ([_sid, _uid, user, seat]) => user === currentUser && seat && seat.length > 0
-                    );
-                    if (seated.length === 0) {
-                        this._sessionPath = '/org/freedesktop/login1/session/auto';
-                        this._resolvingSession = false;
-                        return;
-                    }
-                    if (seated.length === 1) {
-                        this._sessionPath = seated[0][4];
-                        this._resolvingSession = false;
-                        return;
-                    }
-
-                    // Multiple seated sessions exist (e.g. closing session after logout/login):
-                    // pick the one that is genuinely Active and graphical (wayland/x11).
-                    let remaining = seated.length;
-                    let bestPath = seated[seated.length - 1][4];
-                    let bestScore = -1;
-
-                    for (const entry of seated) {
-                        const objPath = entry[4];
-                        this._getSessionProp(objPath, 'Active', active => {
-                            this._getSessionProp(objPath, 'Type', stype => {
-                                if (this._destroyed)
-                                    return;
-                                let score = 0;
-                                if (active === true)
-                                    score += 10;
-                                if (stype === 'wayland' || stype === 'x11')
-                                    score += 3;
-                                if (score > bestScore) {
-                                    bestScore = score;
-                                    bestPath = objPath;
-                                }
-                                remaining -= 1;
-                                if (remaining <= 0) {
-                                    this._sessionPath = bestPath;
-                                    this._resolvingSession = false;
-                                }
-                            });
-                        });
-                    }
-                } catch {
-                    this._sessionPath = '/org/freedesktop/login1/session/auto';
-                    this._resolvingSession = false;
-                }
-            }
-        );
-    }
-
-    invalidateSession() {
-        this._sessionPath = null;
-        this._resolveSessionPath();
-    }
-
-    setBrightness(device, on, onDone = null) {
-        if (this._destroyed)
-            return;
-
-        const target = on ? device.maxBrightness : 0;
-        const primary = this._sessionPath || '/org/freedesktop/login1/session/auto';
-
-        const tryCall = (sessionPath, allowFallback) => {
-            Gio.DBus.system.call(
-                LOGIND_BUS,
-                sessionPath,
-                LOGIND_SESSION_IFACE,
-                'SetBrightness',
-                new GLib.Variant('(ssu)', ['leds', device.ledName, target]),
-                null,
-                Gio.DBusCallFlags.NONE,
-                2500,
-                null,
-                (conn, res) => {
-                    if (this._destroyed)
-                        return;
-                    try {
-                        conn.call_finish(res);
-                        this._sessionPath = sessionPath;
-                        if (onDone)
-                            onDone(true);
-                    } catch {
-                        if (allowFallback && sessionPath !== '/org/freedesktop/login1/session/auto') {
-                            this._sessionPath = null;
-                            tryCall('/org/freedesktop/login1/session/auto', false);
-                        } else {
-                            this.invalidateSession();
-                            if (onDone)
-                                onDone(false);
-                        }
-                    }
-                }
-            );
-        };
-
-        tryCall(primary, true);
-    }
-
-    destroy() {
-        this._destroyed = true;
-    }
-}
 
 const Km180Toggle = GObject.registerClass(
 class Km180Toggle extends QuickSettings.QuickMenuToggle {
@@ -378,6 +48,9 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
         this._inFlightOps = 0;
         this._disabledIds = new Set();
         this._lastConfigMtime = 0;
+        this._configMonitor = null;
+        this._configMonitorId = 0;
+        this._serviceTickCounter = 0;
 
         this._iconOn = Gio.icon_new_for_string(
             `${extension.path}/icons/km180-light-on-symbolic.svg`
@@ -389,7 +62,18 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
 
         this.menu.setHeader(this._iconOn, 'Anivia KM180 Light', 'Keyboard Backlight Controller');
 
-        // Wayland Guard toggle inside submenu
+        // Quick Actions (full parity with GTK4 app Turn On / Turn Off buttons)
+        const turnOnItem = new PopupMenu.PopupMenuItem('Turn All Keyboards On');
+        turnOnItem.connect('activate', () => this.setSelectedState(true));
+        this.menu.addMenuItem(turnOnItem);
+
+        const turnOffItem = new PopupMenu.PopupMenuItem('Turn All Keyboards Off');
+        turnOffItem.connect('activate', () => this.setSelectedState(false));
+        this.menu.addMenuItem(turnOffItem);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Automation & Guard'));
+
+        // Wayland Guard toggle
         this._guardItem = new PopupMenu.PopupSwitchMenuItem(
             'Wayland Guard (Keep Light On)',
             this._settings.get_boolean('keep-on')
@@ -407,12 +91,74 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
         });
         this.menu.addMenuItem(this._guardItem);
 
+        // Background systemd service toggle (parity with GTK4 app)
+        this._bgServiceItem = new PopupMenu.PopupSwitchMenuItem(
+            'Background Service (systemd)',
+            false
+        );
+        this._bgServiceItem.connect('toggled', (_item, state) => {
+            if (this._updatingUi)
+                return;
+            if (state) {
+                this._settings.set_boolean('keep-on', true);
+                this._lastConfigMtime = writeSharedConfig({
+                    bg_guard_enabled: true,
+                    keep_on: true,
+                    desired_on: true,
+                });
+            } else {
+                this._lastConfigMtime = writeSharedConfig({bg_guard_enabled: false});
+            }
+            setSystemdServiceAsync(state, (ok, msg) => {
+                if (!ok) {
+                    this._updatingUi = true;
+                    this._bgServiceItem.setToggleState(!state);
+                    this._updatingUi = false;
+                    Main.notify('Anivia KM180 Light', msg);
+                } else if (state) {
+                    this.setSelectedState(true);
+                }
+            });
+        });
+        this.menu.addMenuItem(this._bgServiceItem);
+
+        // Login autostart toggle (parity with GTK4 app)
+        this._autostartItem = new PopupMenu.PopupSwitchMenuItem(
+            'Turn On at Login (Autostart)',
+            isAutostartEnabled()
+        );
+        this._autostartItem.connect('toggled', (_item, state) => {
+            if (this._updatingUi)
+                return;
+            const ok = setAutostart(state);
+            if (!ok) {
+                this._updatingUi = true;
+                this._autostartItem.setToggleState(!state);
+                this._updatingUi = false;
+                return;
+            }
+            this._settings.set_boolean('turn-on-startup', state);
+            this._lastConfigMtime = writeSharedConfig({
+                autostart_enabled: state,
+                turn_on_startup: state,
+            });
+        });
+        this.menu.addMenuItem(this._autostartItem);
+
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Connected Keyboards'));
 
         this._devicesSection = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._devicesSection);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const refreshItem = new PopupMenu.PopupMenuItem('Refresh Keyboards');
+        refreshItem.connect('activate', () => {
+            this._devices = [];
+            this.syncDevices(false);
+            this._refreshServiceAndAutostartSwitches();
+        });
+        this.menu.addMenuItem(refreshItem);
 
         const openAppItem = new PopupMenu.PopupMenuItem('Open Anivia KM180 Light App');
         openAppItem.connect('activate', () => this._launchDesktopApp());
@@ -424,27 +170,85 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
 
         this.connect('clicked', () => this.toggleSelected());
 
-        this._settingsChangedId = this._settings.connect('changed::keep-on', () => {
-            const keepOn = this._settings.get_boolean('keep-on');
-            this._updatingUi = true;
-            this._guardItem.setToggleState(keepOn);
-            this._updatingUi = false;
-        });
+        // Bind GSettings changes -> UI + shared config.json
+        this._settingsSignalIds = [
+            this._settings.connect('changed::keep-on', () => {
+                const keepOn = this._settings.get_boolean('keep-on');
+                this._updatingUi = true;
+                this._guardItem.setToggleState(keepOn);
+                this._updatingUi = false;
+            }),
+            this._settings.connect('changed::selected-usb-ids', () => {
+                this._lastConfigMtime = writeSharedConfig({
+                    selected_usb_ids: this._settings.get_strv('selected-usb-ids'),
+                });
+                this.syncDevices(true);
+            }),
+            this._settings.connect('changed::poll-interval-ms', () => {
+                this._lastConfigMtime = writeSharedConfig({
+                    poll_interval_ms: this._settings.get_int('poll-interval-ms'),
+                });
+            }),
+            this._settings.connect('changed::show-indicator', () => {
+                this._lastConfigMtime = writeSharedConfig({
+                    show_indicator: this._settings.get_int('show-indicator'),
+                });
+            }),
+            this._settings.connect('changed::turn-on-startup', () => {
+                const startup = this._settings.get_boolean('turn-on-startup');
+                this._lastConfigMtime = writeSharedConfig({turn_on_startup: startup});
+            }),
+        ];
 
-        this._selectionChangedId = this._settings.connect('changed::selected-usb-ids', () => {
-            this._lastConfigMtime = writeSharedConfig({
-                selected_usb_ids: this._settings.get_strv('selected-usb-ids'),
-            });
-            this.syncDevices(true);
-        });
-
-        // Pull initial shared config state if present
-        this._syncFromSharedConfig();
+        this._setupConfigMonitor();
+        this._syncFromSharedConfig(true);
+        this._refreshServiceAndAutostartSwitches();
     }
 
-    _syncFromSharedConfig() {
+    _setupConfigMonitor() {
+        try {
+            const dirPath = getConfigDir();
+            GLib.mkdir_with_parents(dirPath, 0o755);
+            const dirFile = Gio.File.new_for_path(dirPath);
+            this._configMonitor = dirFile.monitor_directory(Gio.FileMonitorFlags.NONE, null);
+            this._configMonitorId = this._configMonitor.connect('changed', (_mon, file, _other, eventType) => {
+                if (!file || file.get_basename() !== 'config.json')
+                    return;
+                if (
+                    eventType === Gio.FileMonitorEvent.CHANGES_DONE_HINT ||
+                    eventType === Gio.FileMonitorEvent.CREATED ||
+                    eventType === Gio.FileMonitorEvent.MOVED_IN
+                ) {
+                    this._syncFromSharedConfig(false);
+                    this._refreshServiceAndAutostartSwitches();
+                }
+            });
+        } catch {
+            // Polling fallback still handles sync
+        }
+    }
+
+    _refreshServiceAndAutostartSwitches() {
+        const autoOn = isAutostartEnabled();
+        this._updatingUi = true;
+        this._autostartItem.setToggleState(autoOn);
+        this._updatingUi = false;
+
+        checkSystemdServiceAsync((available, active) => {
+            if (!this._bgServiceItem)
+                return;
+            this._bgServiceItem.visible = available;
+            if (available) {
+                this._updatingUi = true;
+                this._bgServiceItem.setToggleState(active);
+                this._updatingUi = false;
+            }
+        });
+    }
+
+    _syncFromSharedConfig(force = false) {
         const mtime = getSharedConfigMtime();
-        if (mtime === 0 || mtime <= this._lastConfigMtime)
+        if (mtime === 0 || (!force && mtime <= this._lastConfigMtime))
             return;
         this._lastConfigMtime = mtime;
 
@@ -456,6 +260,20 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
                 this._guardItem.setToggleState(cfg.keep_on);
                 this._updatingUi = false;
             }
+        }
+        if (typeof cfg.turn_on_startup === 'boolean') {
+            if (this._settings.get_boolean('turn-on-startup') !== cfg.turn_on_startup)
+                this._settings.set_boolean('turn-on-startup', cfg.turn_on_startup);
+        }
+        if (typeof cfg.poll_interval_ms === 'number') {
+            const clamped = Math.min(5000, Math.max(200, Math.round(cfg.poll_interval_ms)));
+            if (this._settings.get_int('poll-interval-ms') !== clamped)
+                this._settings.set_int('poll-interval-ms', clamped);
+        }
+        if (typeof cfg.show_indicator === 'number') {
+            const clamped = Math.min(2, Math.max(0, Math.round(cfg.show_indicator)));
+            if (this._settings.get_int('show-indicator') !== clamped)
+                this._settings.set_int('show-indicator', clamped);
         }
         if (Array.isArray(cfg.disabled_usb_ids)) {
             this._disabledIds = new Set(
@@ -484,8 +302,9 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
             app.activate();
             return;
         }
+        const exe = resolveAppExecutable() || 'anivia-km180-light';
         try {
-            Gio.Subprocess.new(['anivia-km180-light', 'gui'], Gio.SubprocessFlags.NONE);
+            Gio.Subprocess.new([exe, 'gui'], Gio.SubprocessFlags.NONE);
         } catch {
             Main.notify(
                 'Anivia KM180 Light',
@@ -544,7 +363,12 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
         if (this._inFlightOps > 0)
             return;
 
-        this._syncFromSharedConfig();
+        this._syncFromSharedConfig(false);
+
+        // Refresh autostart & systemd switches every ~5 ticks so external changes stay reflected
+        this._serviceTickCounter = (this._serviceTickCounter + 1) % 6;
+        if (this._serviceTickCounter === 0)
+            this._refreshServiceAndAutostartSwitches();
 
         const live = discoverKeyboards();
         const oldKeys = this._devices.map(d => d.ledName).join(',');
@@ -647,13 +471,18 @@ class Km180Toggle extends QuickSettings.QuickMenuToggle {
     }
 
     destroy() {
-        if (this._settingsChangedId) {
-            this._settings.disconnect(this._settingsChangedId);
-            this._settingsChangedId = 0;
+        if (this._configMonitor) {
+            if (this._configMonitorId) {
+                this._configMonitor.disconnect(this._configMonitorId);
+                this._configMonitorId = 0;
+            }
+            this._configMonitor.cancel();
+            this._configMonitor = null;
         }
-        if (this._selectionChangedId) {
-            this._settings.disconnect(this._selectionChangedId);
-            this._selectionChangedId = 0;
+        if (this._settingsSignalIds) {
+            for (const id of this._settingsSignalIds)
+                this._settings.disconnect(id);
+            this._settingsSignalIds = [];
         }
         this._deviceItems.clear();
         super.destroy();

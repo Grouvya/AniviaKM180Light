@@ -2,7 +2,7 @@
 set -e
 
 APP_NAME="anivia-km180-light"
-VERSION="1.1.0"
+VERSION="1.2.0"
 APP_DIR="AppDir"
 DEB_DIR=$(mktemp -d)
 trap 'rm -rf "$DEB_DIR"' EXIT

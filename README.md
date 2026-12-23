@@ -50,9 +50,9 @@ Budget RGB/rainbow backlit USB keyboards like the **Anivia KM180** wire their ha
 ## Installation
 
 ### Method 1: Debian / Ubuntu `.deb` Package (Recommended)
-Download the latest `anivia-km180-light_1.1.0_all.deb` from the [Releases](https://github.com/Grouvya/AniviaKM180Light/releases) page and install it:
+Download the latest `anivia-km180-light_1.2.0_all.deb` from the [Releases](https://github.com/Grouvya/AniviaKM180Light/releases) page and install it:
 ```bash
-sudo apt install ./anivia-km180-light_1.1.0_all.deb
+sudo apt install ./anivia-km180-light_1.2.0_all.deb
 ```
 
 ### Method 2: Snap Store
@@ -90,7 +90,10 @@ chmod +x km180_light.py
 ```
 
 ### Method 4: GNOME Shell Extension (GNOME 45 – 50)
-Control your Anivia KM180 backlight directly from **GNOME Quick Settings** and the top panel (with built-in Wayland Guard, per-keyboard toggles, and Libadwaita preferences):
+Full feature parity with the desktop app directly inside **GNOME Quick Settings**, the top panel, and Extension Preferences—with **real-time bidirectional settings sync** (`~/.config/anivia-km180-light/config.json` + GSettings):
+- Master **Turn All On / Off** & one-click Quick Settings pill (plus middle-click top-bar toggle)
+- **Wayland Guard**, **Background systemd service**, **Login Autostart**, **Guard Check Interval (ms)**, and **Top Bar Icon Visibility**
+- Per-keyboard inclusion checkboxes + live individual ON/OFF test switches + **Refresh Keyboards**
 
 ```bash
 # Install from source
@@ -107,11 +110,11 @@ gnome-extensions enable anivia-km180-light@grouvya.dev
 ```bash
 # Build .deb package
 ./build_linux.sh
-sudo apt install ./anivia-km180-light_1.1.0_all.deb
+sudo apt install ./anivia-km180-light_1.2.0_all.deb
 
 # Build .snap package
 snapcraft pack
-sudo snap install --dangerous ./anivia-km180-light_1.1.0_amd64.snap
+sudo snap install --dangerous ./anivia-km180-light_1.2.0_amd64.snap
 ```
 
 ---

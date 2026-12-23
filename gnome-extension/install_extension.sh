@@ -21,7 +21,7 @@ echo "Packing extension ZIP bundle..."
 rm -f "$ZIP_OUT"
 (
     cd "$INSTALL_DIR"
-    zip -r "$ZIP_OUT" metadata.json extension.js prefs.js icons/ schemas/ -x '*/.*'
+    zip -r "$ZIP_OUT" metadata.json extension.js prefs.js shared.js icons/ schemas/ -x '*/.*'
 )
 
 echo "Done!"
