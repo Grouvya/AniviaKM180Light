@@ -1,6 +1,6 @@
 name: anivia-km180-light
 base: core24
-version: '1.0.0'
+version: '1.1.0'
 title: Anivia KM180 Light
 summary: Turn on and keep on the Anivia KM180 keyboard backlight on Wayland & X11
 description: |

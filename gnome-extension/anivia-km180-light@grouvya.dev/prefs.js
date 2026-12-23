@@ -7,6 +7,40 @@ import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/ex
 
 const LEDS_DIR = '/sys/class/leds';
 const DECODER = new TextDecoder('utf-8');
+const ENCODER = new TextEncoder();
+
+function writeSharedConfigPatch(patch) {
+    try {
+        const path = GLib.build_filenamev([
+            GLib.get_user_config_dir(),
+            'anivia-km180-light',
+            'config.json',
+        ]);
+        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
+        const file = Gio.File.new_for_path(path);
+        let current = {};
+        try {
+            const [ok, bytes] = file.load_contents(null);
+            if (ok) {
+                const parsed = JSON.parse(DECODER.decode(bytes));
+                if (parsed && typeof parsed === 'object')
+                    current = parsed;
+            }
+        } catch {
+            // ignore
+        }
+        const next = {...current, ...patch, updated_at: Math.round(Date.now()) / 1000};
+        file.replace_contents(
+            ENCODER.encode(`${JSON.stringify(next, null, 2)}\n`),
+            null,
+            false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION,
+            null
+        );
+    } catch {
+        // ignore
+    }
+}
 
 function readTextFile(path) {
     try {
@@ -122,6 +156,12 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
             subtitle: 'Re-enables the backlight whenever Caps Lock, Num Lock, or USB replug resets Scroll Lock',
         });
         settings.bind('keep-on', keepOnRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        keepOnRow.connect('notify::active', () => {
+            writeSharedConfigPatch({
+                keep_on: keepOnRow.active,
+                ...(keepOnRow.active ? {desired_on: true} : {}),
+            });
+        });
         guardGroup.add(keepOnRow);
 
         const startupRow = new Adw.SwitchRow({
@@ -203,10 +243,14 @@ export default class AniviaKm180LightPreferences extends ExtensionPreferences {
                     else
                         current.delete(dev.key.toLowerCase());
 
-                    if (current.size === devices.length || current.size === 0)
+                    if (current.size === devices.length || current.size === 0) {
                         settings.set_strv('selected-usb-ids', []);
-                    else
-                        settings.set_strv('selected-usb-ids', [...current].sort());
+                        writeSharedConfigPatch({selected_usb_ids: []});
+                    } else {
+                        const list = [...current].sort();
+                        settings.set_strv('selected-usb-ids', list);
+                        writeSharedConfigPatch({selected_usb_ids: list});
+                    }
                 });
                 devicesGroup.add(row);
             }

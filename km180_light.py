@@ -14,6 +14,7 @@ and xset fallbacks), so it works without sudo on both Wayland and X11.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import shlex
@@ -21,22 +22,31 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 APP_ID = "dev.grouvya.AniviaKM180Light"
 APP_NAME = "Anivia KM180 Light"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 ICON_PATH = SCRIPT_DIR / "icon.svg"
 
 LEDS_DIR = Path("/sys/class/leds")
-XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-CONFIG_DIR = XDG_CONFIG / "anivia-km180-light"
+REAL_HOME = Path(os.environ.get("SNAP_REAL_HOME") or Path.home())
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or (REAL_HOME / ".config"))
+if os.environ.get("SNAP"):
+    # Inside Snap confinement, XDG_CONFIG_HOME points into ~/snap/<name>/current/.config,
+    # while dot-config-autostart grants access to the real ~/.config/autostart.
+    REAL_CONFIG = REAL_HOME / ".config"
+else:
+    REAL_CONFIG = XDG_CONFIG
+
+CONFIG_DIR = REAL_CONFIG / "anivia-km180-light"
 CONFIG_FILE = CONFIG_DIR / "config.json"
-AUTOSTART_FILE = XDG_CONFIG / "autostart" / "anivia-km180-light.desktop"
-SYSTEMD_USER_DIR = XDG_CONFIG / "systemd" / "user"
+AUTOSTART_FILE = REAL_CONFIG / "autostart" / "anivia-km180-light.desktop"
+SYSTEMD_USER_DIR = REAL_CONFIG / "systemd" / "user"
 SERVICE_NAME = "anivia-km180-light.service"
 SERVICE_FILE = SYSTEMD_USER_DIR / SERVICE_NAME
 
@@ -132,6 +142,10 @@ class KeyboardLED:
         return ""
 
     @property
+    def key(self) -> str:
+        return self.usb_id or self.led_name.lower()
+
+    @property
     def display_name(self) -> str:
         parts = [p.strip() for p in (self.usb_manufacturer, self.usb_product) if p and p.strip()]
         if parts:
@@ -180,8 +194,16 @@ def discover_keyboards() -> list[KeyboardLED]:
         return []
 
     devices: list[KeyboardLED] = []
-    for entry in sorted(LEDS_DIR.glob("*::scrolllock")):
-        resolved = entry.resolve()
+    try:
+        entries = sorted(LEDS_DIR.glob("*::scrolllock"))
+    except OSError:
+        return []
+
+    for entry in entries:
+        try:
+            resolved = entry.resolve()
+        except OSError:
+            resolved = entry
         input_name = _read_text(resolved.parent / "name")
         vid, pid, mfg, prod = _find_usb_info(resolved)
         brightness = _read_int(entry / "brightness", 0)
@@ -202,20 +224,60 @@ def discover_keyboards() -> list[KeyboardLED]:
     return devices
 
 
-def load_config() -> dict:
+def _config_path_writable() -> Path:
+    """Choose config file path, falling back to XDG_CONFIG inside strict snaps if needed."""
     try:
-        if CONFIG_FILE.is_file():
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-    except (OSError, json.JSONDecodeError):
-        pass
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        return CONFIG_FILE
+    except OSError:
+        fallback = XDG_CONFIG / "anivia-km180-light"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback / "config.json"
+
+
+def config_mtime() -> float:
+    for candidate in (CONFIG_FILE, XDG_CONFIG / "anivia-km180-light" / "config.json"):
+        try:
+            if candidate.is_file():
+                return candidate.stat().st_mtime
+        except OSError:
+            pass
+    return 0.0
+
+
+def load_config() -> dict:
+    for candidate in (CONFIG_FILE, XDG_CONFIG / "anivia-km180-light" / "config.json"):
+        try:
+            if candidate.is_file():
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except (OSError, json.JSONDecodeError):
+            pass
     return {}
 
 
 def save_config(data: dict) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    """Atomically write shared config so GUI, CLI, watch daemon, and GNOME extension stay in sync."""
+    target = _config_path_writable()
+    payload = dict(data)
+    payload["updated_at"] = round(time.time(), 3)
+    raw = json.dumps(payload, indent=2) + "\n"
+    try:
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".config-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(raw)
+                fh.flush()
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        target.write_text(raw, encoding="utf-8")
 
 
 def filter_devices(
@@ -240,12 +302,32 @@ def filter_devices(
         ]
 
     if selected_usb_ids:
-        wanted = {x.lower() for x in selected_usb_ids}
-        matched = [d for d in devices if d.usb_id in wanted or d.led_name.lower() in wanted]
-        if matched:
-            return matched
+        wanted = {x.lower() for x in selected_usb_ids if x}
+        if wanted:
+            matched = [d for d in devices if d.usb_id in wanted or d.led_name.lower() in wanted]
+            if matched:
+                return matched
 
     return devices
+
+
+def _acquire_watch_lock() -> object | None:
+    """Acquire a non-blocking single-instance lock for watch mode."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir and Path(runtime_dir).is_dir():
+        lock_path = Path(runtime_dir) / "anivia-km180-light-watch.lock"
+    else:
+        lock_path = Path(tempfile.gettempdir()) / f"anivia-km180-light-watch-{os.getuid()}.lock"
+
+    fh = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        return fh
+    except BlockingIOError:
+        fh.close()
+        return None
 
 
 class LogindController:
@@ -265,6 +347,25 @@ class LogindController:
         except Exception:
             self._gio_available = False
 
+    def _get_session_prop_gio(self, obj_path: str, prop_name: str, default: object = None) -> object:
+        if not self._gio_available or self._gio_bus is None:
+            return default
+        try:
+            prop = self._gio_bus.call_sync(
+                "org.freedesktop.login1",
+                obj_path,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                self._GLib.Variant("(ss)", ("org.freedesktop.login1.Session", prop_name)),
+                self._GLib.VariantType("(v)"),
+                self._Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            return prop.unpack()[0]
+        except Exception:
+            return default
+
     def _find_session_path_gio(self) -> str:
         if not self._gio_available or self._gio_bus is None:
             return "/org/freedesktop/login1/session/auto"
@@ -279,30 +380,30 @@ class LogindController:
                 None,
                 self._GLib.VariantType("(a(susso))"),
                 self._Gio.DBusCallFlags.NONE,
-                2000,
+                1500,
                 None,
             )
             sessions = res.unpack()[0]
             seated = [s for s in sessions if s[1] == uid and s[3]]
+
+            best_path: str | None = None
+            best_score = -1
             for _sid, _suid, _user, _seat, obj_path in seated:
-                try:
-                    prop = self._gio_bus.call_sync(
-                        "org.freedesktop.login1",
-                        obj_path,
-                        "org.freedesktop.DBus.Properties",
-                        "Get",
-                        self._GLib.Variant("(ss)", ("org.freedesktop.login1.Session", "Active")),
-                        self._GLib.VariantType("(v)"),
-                        self._Gio.DBusCallFlags.NONE,
-                        2000,
-                        None,
-                    )
-                    if prop.unpack()[0]:
-                        return obj_path
-                except Exception:
-                    pass
-            if seated:
-                return seated[0][4]
+                active = bool(self._get_session_prop_gio(obj_path, "Active", False))
+                state = str(self._get_session_prop_gio(obj_path, "State", ""))
+                stype = str(self._get_session_prop_gio(obj_path, "Type", ""))
+                score = 0
+                if active:
+                    score += 10
+                if state == "active":
+                    score += 5
+                if stype in ("wayland", "x11"):
+                    score += 3
+                if score > best_score:
+                    best_score = score
+                    best_path = obj_path
+            if best_path:
+                return best_path
         except Exception:
             pass
 
@@ -315,16 +416,33 @@ class LogindController:
                 out = subprocess.check_output(
                     ["loginctl", "list-sessions", "--no-legend"],
                     text=True,
-                    timeout=3,
+                    timeout=2,
                 )
+                candidates: list[tuple[int, str]] = []
                 for line in out.splitlines():
                     parts = line.split()
                     if len(parts) >= 4 and parts[1] == uid_str and parts[3] != "-":
                         sid = parts[0]
+                        score = 1
+                        try:
+                            info = subprocess.check_output(
+                                ["loginctl", "show-session", sid, "-p", "Active", "-p", "Type"],
+                                text=True,
+                                timeout=2,
+                            )
+                            if "Active=yes" in info:
+                                score += 10
+                            if "Type=wayland" in info or "Type=x11" in info:
+                                score += 3
+                        except Exception:
+                            pass
                         encoded = "".join(
                             f"_{ord(ch):02x}" if not ch.isalpha() else ch for ch in sid
                         )
-                        return f"/org/freedesktop/login1/session/{encoded}"
+                        candidates.append((score, f"/org/freedesktop/login1/session/{encoded}"))
+                if candidates:
+                    candidates.sort(reverse=True)
+                    return candidates[0][1]
             except Exception:
                 pass
         return "/org/freedesktop/login1/session/auto"
@@ -332,9 +450,10 @@ class LogindController:
     def set_brightness(self, led: KeyboardLED, on: bool) -> tuple[bool, str]:
         """Set a Scroll Lock LED ON or OFF. Returns (success, method_or_error)."""
         target = led.max_brightness if on else 0
+        last_err = ""
 
         if self._gio_available and self._gio_bus is not None:
-            candidates = []
+            candidates: list[str] = []
             if self._session_path:
                 candidates.append(self._session_path)
             discovered = self._find_session_path_gio()
@@ -353,36 +472,43 @@ class LogindController:
                         self._GLib.Variant("(ssu)", ("leds", led.led_name, target)),
                         None,
                         self._Gio.DBusCallFlags.NONE,
-                        3000,
+                        2000,
                         None,
                     )
                     self._session_path = spath
                     return (True, "logind-dbus")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    last_err = str(exc)
+                    if spath == self._session_path:
+                        self._session_path = None
 
         if shutil.which("busctl"):
             spath = self._find_session_path_cli()
             for candidate in dict.fromkeys([spath, "/org/freedesktop/login1/session/auto"]):
-                proc = subprocess.run(
-                    [
-                        "busctl",
-                        "call",
-                        "org.freedesktop.login1",
-                        candidate,
-                        "org.freedesktop.login1.Session",
-                        "SetBrightness",
-                        "ssu",
-                        "leds",
-                        led.led_name,
-                        str(target),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                )
-                if proc.returncode == 0:
-                    return (True, "busctl-logind")
+                try:
+                    proc = subprocess.run(
+                        [
+                            "busctl",
+                            "call",
+                            "org.freedesktop.login1",
+                            candidate,
+                            "org.freedesktop.login1.Session",
+                            "SetBrightness",
+                            "ssu",
+                            "leds",
+                            led.led_name,
+                            str(target),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                    )
+                    if proc.returncode == 0:
+                        return (True, "busctl-logind")
+                    if proc.stderr.strip():
+                        last_err = proc.stderr.strip()
+                except Exception as exc:
+                    last_err = str(exc)
 
         try:
             (led.sysfs_path / "brightness").write_text(f"{target}\n", encoding="utf-8")
@@ -391,19 +517,24 @@ class LogindController:
             pass
 
         if os.environ.get("XDG_SESSION_TYPE") == "x11" and shutil.which("xset"):
-            cmd = ["xset", "led" if on else "-led", "named", "Scroll Lock"]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
-            if proc.returncode == 0:
-                return (True, "xset")
+            try:
+                cmd = ["xset", "led" if on else "-led", "named", "Scroll Lock"]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+                if proc.returncode == 0:
+                    return (True, "xset")
+            except Exception:
+                pass
+
+        if os.environ.get("SNAP"):
+            return (
+                False,
+                "Snap permission denied. Run: sudo snap connect anivia-km180-light:login-session-control && sudo snap connect anivia-km180-light:hardware-observe",
+            )
 
         return (
             False,
-            f"Could not set {led.led_name} (logind D-Bus and sysfs write both denied).",
+            f"Could not set {led.led_name} ({last_err or 'logind D-Bus and sysfs write denied'}).",
         )
-
-
-def is_autostart_enabled() -> bool:
-    return AUTOSTART_FILE.is_file()
 
 
 def _get_exec_command(subcommand: str, device_filter: str | None = None) -> list[str]:
@@ -420,54 +551,83 @@ def _get_exec_command(subcommand: str, device_filter: str | None = None) -> list
     return cmd
 
 
-def set_autostart(enabled: bool, watch_mode: bool = True, device_filter: str | None = None) -> None:
-    """Create or remove XDG autostart .desktop entry to turn the light on at login."""
+def is_autostart_enabled() -> bool:
+    return AUTOSTART_FILE.is_file()
+
+
+def set_autostart(enabled: bool, device_filter: str | None = None) -> tuple[bool, str]:
+    """Create or remove XDG autostart .desktop entry (one-shot turn-on at login)."""
     if not enabled:
         try:
             AUTOSTART_FILE.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return
+            return (True, "Autostart entry removed.")
+        except OSError as exc:
+            return (False, f"Could not remove autostart entry: {exc}")
 
-    AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
-    cmd_parts = _get_exec_command("watch" if watch_mode else "on", device_filter=device_filter)
-    exec_line = " ".join(shlex.quote(p) for p in cmd_parts)
+    try:
+        AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+        # Use one-shot 'on' at login so autostart never spawns a duplicate competing watch daemon.
+        cmd_parts = _get_exec_command("on", device_filter=device_filter)
+        exec_line = " ".join(shlex.quote(p) for p in cmd_parts)
 
-    icon_value = "anivia-km180-light"
-    if not os.environ.get("SNAP") and not str(Path(__file__).resolve()).startswith("/usr/lib/"):
-        icon_value = str(ICON_PATH) if ICON_PATH.is_file() else "input-keyboard"
+        icon_value = "anivia-km180-light"
+        if not os.environ.get("SNAP") and not str(Path(__file__).resolve()).startswith("/usr/lib/"):
+            icon_value = str(ICON_PATH) if ICON_PATH.is_file() else "input-keyboard"
 
-    desktop_content = (
-        "[Desktop Entry]\n"
-        "Type=Application\n"
-        f"Name={APP_NAME}\n"
-        "Comment=Keep Anivia KM180 keyboard backlight turned on\n"
-        f"Exec={exec_line}\n"
-        f"Icon={icon_value}\n"
-        "Terminal=false\n"
-        "Categories=Settings;HardwareSettings;\n"
-        "X-GNOME-Autostart-enabled=true\n"
-    )
-    AUTOSTART_FILE.write_text(desktop_content, encoding="utf-8")
+        desktop_content = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={APP_NAME}\n"
+            "Comment=Turn on Anivia KM180 keyboard backlight at login\n"
+            f"Exec={exec_line}\n"
+            f"Icon={icon_value}\n"
+            "Terminal=false\n"
+            "Categories=Settings;HardwareSettings;\n"
+            "X-GNOME-Autostart-enabled=true\n"
+        )
+        AUTOSTART_FILE.write_text(desktop_content, encoding="utf-8")
+        return (True, "Autostart enabled for login.")
+    except OSError as exc:
+        if os.environ.get("SNAP"):
+            return (False, "Connect autostart plug: sudo snap connect anivia-km180-light:dot-config-autostart")
+        return (False, f"Could not write autostart entry: {exc}")
+
+
+def can_manage_systemd_user() -> bool:
+    if os.environ.get("SNAP") or not shutil.which("systemctl"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "is-system-running"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        return proc.stdout.strip() in ("running", "degraded", "starting")
+    except Exception:
+        return False
 
 
 def is_background_guard_active() -> bool:
     """Return True if the systemd user background guard service is running."""
-    if not shutil.which("systemctl"):
+    if os.environ.get("SNAP") or not shutil.which("systemctl"):
         return False
-    proc = subprocess.run(
-        ["systemctl", "--user", "is-active", SERVICE_NAME],
-        capture_output=True,
-        text=True,
-        timeout=3,
-    )
-    return proc.returncode == 0
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "is-active", SERVICE_NAME],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
 
 
 def set_background_guard(enabled: bool) -> tuple[bool, str]:
     """Enable/start or stop/disable the systemd --user background Wayland guard."""
-    if not shutil.which("systemctl"):
-        return (False, "systemctl is not available on this system.")
+    if os.environ.get("SNAP") or not shutil.which("systemctl"):
+        return (False, "Systemd user services are unavailable inside Snap; use the GNOME extension or in-app guard.")
 
     if not enabled:
         subprocess.run(
@@ -526,12 +686,13 @@ def cmd_set_state(
     use_saved_filter: bool = True,
 ) -> int:
     devices = discover_keyboards()
-    cfg = load_config() if use_saved_filter and not device_filter and not led_filter else {}
+    cfg = load_config()
+    selected = cfg.get("selected_usb_ids") if (use_saved_filter and not device_filter and not led_filter) else None
     targets = filter_devices(
         devices,
         device_filter=device_filter,
         led_filter=led_filter,
-        selected_usb_ids=cfg.get("selected_usb_ids"),
+        selected_usb_ids=selected,
     )
 
     if not targets:
@@ -544,6 +705,25 @@ def cmd_set_state(
         want_on = not any(d.is_on for d in targets)
     else:
         want_on = state == "on"
+
+    # Update shared config BEFORE writing LEDs so watch daemons and the GNOME extension do not fight us.
+    disabled = {x.lower() for x in cfg.get("disabled_usb_ids", []) if isinstance(x, str)}
+    if device_filter or led_filter:
+        for dev in targets:
+            if want_on:
+                disabled.discard(dev.key)
+            else:
+                disabled.add(dev.key)
+        cfg["disabled_usb_ids"] = sorted(disabled)
+        if want_on:
+            cfg["desired_on"] = True
+    else:
+        cfg["desired_on"] = want_on
+        if want_on:
+            cfg["disabled_usb_ids"] = []
+        else:
+            cfg["keep_on"] = False
+    save_config(cfg)
 
     ok_count = 0
     for dev in targets:
@@ -564,7 +744,12 @@ def cmd_watch(
     led_filter: str | None,
     interval: float,
 ) -> int:
-    """Continuously keep the keyboard backlight ON (recovers after Caps/Num Lock or replug)."""
+    """Single-instance background watcher that respects shared config.json state."""
+    lock_fh = _acquire_watch_lock()
+    if lock_fh is None:
+        print("Another anivia-km180-light watch instance is already running; exiting.", flush=True)
+        return 0
+
     stop = False
 
     def _handle_signal(_signum: int, _frame: object) -> None:
@@ -575,24 +760,36 @@ def cmd_watch(
     signal.signal(signal.SIGTERM, _handle_signal)
 
     print(f"Watching keyboard Scroll Lock LEDs every {interval:.2f}s (Ctrl+C to stop)...", flush=True)
-    while not stop:
-        devices = discover_keyboards()
-        cfg = load_config() if not device_filter and not led_filter else {}
-        targets = filter_devices(
-            devices,
-            device_filter=device_filter,
-            led_filter=led_filter,
-            selected_usb_ids=cfg.get("selected_usb_ids"),
-        )
-        for dev in targets:
-            if not dev.is_on:
-                ok, detail = controller.set_brightness(dev, True)
-                if ok:
-                    print(
-                        f"Restored ON: {dev.led_name} ({dev.display_name} [{dev.usb_id or 'local'}]) via {detail}",
-                        flush=True,
-                    )
-        time.sleep(interval)
+    try:
+        while not stop:
+            cfg = load_config()
+            # Respect explicit OFF / paused guard from GUI, CLI, or GNOME extension!
+            guard_active = bool(cfg.get("keep_on", True)) and bool(cfg.get("desired_on", True))
+            if guard_active:
+                disabled = {x.lower() for x in cfg.get("disabled_usb_ids", []) if isinstance(x, str)}
+                devices = discover_keyboards()
+                targets = filter_devices(
+                    devices,
+                    device_filter=device_filter,
+                    led_filter=led_filter,
+                    selected_usb_ids=None if (device_filter or led_filter) else cfg.get("selected_usb_ids"),
+                )
+                for dev in targets:
+                    if dev.key in disabled:
+                        continue
+                    if not dev.is_on:
+                        ok, detail = controller.set_brightness(dev, True)
+                        if ok:
+                            print(
+                                f"Restored ON: {dev.led_name} ({dev.display_name} [{dev.usb_id or 'local'}]) via {detail}",
+                                flush=True,
+                            )
+            time.sleep(interval)
+    finally:
+        try:
+            lock_fh.close()
+        except Exception:
+            pass
 
     return 0
 
@@ -609,14 +806,22 @@ def create_main_window(app: object, controller: LogindController) -> object:
     class LightWindow(Adw.ApplicationWindow):
         def __init__(self, app: Adw.Application) -> None:
             super().__init__(application=app, title=APP_NAME)
-            self.set_default_size(480, 650)
+            self.set_default_size(500, 680)
             self.set_size_request(400, 500)
 
             self.config = load_config()
+            self._last_cfg_mtime = config_mtime()
             self.keep_on = bool(self.config.get("keep_on", False))
-            self.selected_ids: set[str] = set(self.config.get("selected_usb_ids", []))
+            self.desired_on = bool(self.config.get("desired_on", True))
+            self.selected_ids: set[str] = {
+                x.lower() for x in self.config.get("selected_usb_ids", []) if isinstance(x, str)
+            }
+            self.disabled_ids: set[str] = {
+                x.lower() for x in self.config.get("disabled_usb_ids", []) if isinstance(x, str)
+            }
             self._updating_ui = False
             self._device_rows: list[tuple[KeyboardLED, Gtk.Switch, Gtk.CheckButton, Gtk.Label]] = []
+            self._systemd_supported = can_manage_systemd_user()
 
             self._install_actions()
             self._build_ui()
@@ -727,15 +932,16 @@ def create_main_window(app: object, controller: LogindController) -> object:
 
             self.bg_guard_row = Adw.SwitchRow(
                 title="Keep Light On in Background",
-                subtitle="Runs a lightweight systemd user service even after closing this window",
+                subtitle="Runs a single-instance systemd user service even after closing this window",
             )
             self.bg_guard_row.set_active(is_background_guard_active())
+            self.bg_guard_row.set_visible(self._systemd_supported)
             self.bg_guard_row.connect("notify::active", self._on_bg_guard_changed)
             guard_group.add(self.bg_guard_row)
 
             self.keep_on_row = Adw.SwitchRow(
-                title="Keep Light On While App is Open",
-                subtitle="Auto-restores the backlight immediately while this window is running",
+                title="Wayland Guard (Keep Light On)",
+                subtitle="Auto-restores the backlight immediately when Caps Lock, Num Lock, or USB replug resets it",
             )
             self.keep_on_row.set_active(self.keep_on)
             self.keep_on_row.connect("notify::active", self._on_keep_on_changed)
@@ -743,7 +949,7 @@ def create_main_window(app: object, controller: LogindController) -> object:
 
             self.autostart_row = Adw.SwitchRow(
                 title="Turn On Automatically at Login",
-                subtitle="Adds an XDG autostart entry for desktop sign-in",
+                subtitle="Adds a login startup entry to light up your keyboard on sign-in",
             )
             self.autostart_row.set_active(is_autostart_enabled())
             self.autostart_row.connect("notify::active", self._on_autostart_changed)
@@ -774,14 +980,49 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self.toast_overlay.add_toast(toast)
 
         def _save_state(self) -> None:
+            self.config["desired_on"] = self.desired_on
             self.config["keep_on"] = self.keep_on
             self.config["selected_usb_ids"] = sorted(self.selected_ids)
+            self.config["disabled_usb_ids"] = sorted(self.disabled_ids)
             save_config(self.config)
+            self._last_cfg_mtime = config_mtime()
+
+        def _sync_external_config(self) -> None:
+            """Pick up changes written by CLI or GNOME Shell extension without fighting."""
+            mtime = config_mtime()
+            if mtime <= self._last_cfg_mtime:
+                return
+            self._last_cfg_mtime = mtime
+            cfg = load_config()
+            if not cfg:
+                return
+            self.config = cfg
+            self.keep_on = bool(cfg.get("keep_on", self.keep_on))
+            self.desired_on = bool(cfg.get("desired_on", self.desired_on))
+            self.selected_ids = {
+                x.lower() for x in cfg.get("selected_usb_ids", []) if isinstance(x, str)
+            }
+            self.disabled_ids = {
+                x.lower() for x in cfg.get("disabled_usb_ids", []) if isinstance(x, str)
+            }
+            self._updating_ui = True
+            self.keep_on_row.set_active(self.keep_on)
+            for dev, _sw, check, _badge in self._device_rows:
+                wanted = (not self.selected_ids) or (dev.key in self.selected_ids)
+                if check.get_active() != wanted:
+                    check.set_active(wanted)
+            self._updating_ui = False
 
         def _on_bg_guard_changed(self, row: Adw.SwitchRow, _pspec: object) -> None:
             if self._updating_ui:
                 return
             enabled = row.get_active()
+            if enabled:
+                self.keep_on = True
+                self.desired_on = True
+                self._updating_ui = True
+                self.keep_on_row.set_active(True)
+                self._updating_ui = False
             self._save_state()
             ok, msg = set_background_guard(enabled)
             if ok:
@@ -798,19 +1039,25 @@ def create_main_window(app: object, controller: LogindController) -> object:
             if self._updating_ui:
                 return
             self.keep_on = row.get_active()
+            if self.keep_on:
+                self.desired_on = True
             self._save_state()
             if self.keep_on:
                 self._set_selected(True, silent=True)
-                self._toast("Wayland guard active while app is open")
+                self._toast("Wayland guard enabled")
             else:
-                self._toast("In-app guard paused")
+                self._toast("Wayland guard paused")
 
         def _on_autostart_changed(self, row: Adw.SwitchRow, _pspec: object) -> None:
             if self._updating_ui:
                 return
             enabled = row.get_active()
-            set_autostart(enabled, watch_mode=True)
-            self._toast("Autostart enabled for login" if enabled else "Autostart entry removed")
+            ok, msg = set_autostart(enabled)
+            if not ok:
+                self._updating_ui = True
+                row.set_active(not enabled)
+                self._updating_ui = False
+            self._toast(msg, timeout=3)
 
         def _clear_list_box(self) -> None:
             while True:
@@ -837,21 +1084,18 @@ def create_main_window(app: object, controller: LogindController) -> object:
                     self._toast("No keyboard Scroll Lock LEDs detected")
                 return
 
-            if not self.selected_ids:
-                self.selected_ids = {d.usb_id or d.led_name for d in devices}
-                self._save_state()
-
             for dev in devices:
-                key = dev.usb_id or dev.led_name
+                key = dev.key
+                is_checked = (not self.selected_ids) or (key in self.selected_ids)
                 row = Adw.ActionRow(
                     title=dev.display_name,
                     subtitle=f"USB {dev.usb_id or 'local'}  •  {dev.led_name}",
                 )
 
                 check = Gtk.CheckButton(
-                    active=(key in self.selected_ids),
+                    active=is_checked,
                     valign=Gtk.Align.CENTER,
-                    tooltip_text="Include in master toggle & background guard",
+                    tooltip_text="Include in master toggle and Wayland guard",
                 )
                 check.connect("toggled", self._on_check_toggled, key)
                 row.add_prefix(check)
@@ -879,39 +1123,41 @@ def create_main_window(app: object, controller: LogindController) -> object:
         def _on_check_toggled(self, check: Gtk.CheckButton, key: str) -> None:
             if self._updating_ui:
                 return
+            all_keys = {d.key for d, _, _, _ in self._device_rows}
+            if not self.selected_ids:
+                self.selected_ids = set(all_keys)
+
             if check.get_active():
                 self.selected_ids.add(key)
             else:
                 self.selected_ids.discard(key)
+
+            # Empty set means "all detected keyboards"
+            if self.selected_ids == all_keys:
+                self.selected_ids.clear()
+
             self._save_state()
             self._update_hero([d for d, _, _, _ in self._device_rows])
-
-        def _pause_guards_if_needed(self) -> None:
-            """Stop active keep-on guards when the user explicitly turns the light OFF."""
-            stopped_any = False
-            if self.keep_on:
-                self.keep_on = False
-                self._updating_ui = True
-                self.keep_on_row.set_active(False)
-                self._updating_ui = False
-                self._save_state()
-                stopped_any = True
-            if self.bg_guard_row.get_active():
-                set_background_guard(False)
-                self._updating_ui = True
-                self.bg_guard_row.set_active(False)
-                self._updating_ui = False
-                stopped_any = True
-            if stopped_any:
-                self._toast("Keep-on guard paused so the light stays off")
 
         def _on_device_switch(self, _sw: Gtk.Switch, state: bool, dev: KeyboardLED) -> bool:
             if self._updating_ui:
                 return False
-            if not state:
-                key = dev.usb_id or dev.led_name
-                if key in self.selected_ids:
-                    self._pause_guards_if_needed()
+
+            if state:
+                self.disabled_ids.discard(dev.key)
+                self.desired_on = True
+            else:
+                self.disabled_ids.add(dev.key)
+                # Only pause global guard if every selected keyboard is now disabled/off
+                selected_keys = {d.key for d in self._get_selected_devices()}
+                if selected_keys and selected_keys.issubset(self.disabled_ids):
+                    self.keep_on = False
+                    self.desired_on = False
+                    self._updating_ui = True
+                    self.keep_on_row.set_active(False)
+                    self._updating_ui = False
+
+            self._save_state()
 
             ok, detail = controller.set_brightness(dev, state)
             if ok:
@@ -926,7 +1172,7 @@ def create_main_window(app: object, controller: LogindController) -> object:
             current = [d for d, _, _, _ in self._device_rows]
             if not self.selected_ids:
                 return current
-            matched = [d for d in current if (d.usb_id or d.led_name) in self.selected_ids]
+            matched = [d for d in current if d.key in self.selected_ids]
             return matched if matched else current
 
         def _toggle_selected(self) -> None:
@@ -935,8 +1181,16 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self._set_selected(not any_on)
 
         def _set_selected(self, on: bool, silent: bool = False) -> None:
-            if not on:
-                self._pause_guards_if_needed()
+            self.desired_on = on
+            if on:
+                self.disabled_ids.clear()
+            else:
+                if self.keep_on:
+                    self.keep_on = False
+                    self._updating_ui = True
+                    self.keep_on_row.set_active(False)
+                    self._updating_ui = False
+            self._save_state()
 
             targets = self._get_selected_devices()
             if not targets:
@@ -977,7 +1231,7 @@ def create_main_window(app: object, controller: LogindController) -> object:
             self._updating_ui = False
 
         def _update_hero(self, devices: list[KeyboardLED]) -> None:
-            selected = [d for d in devices if (d.usb_id or d.led_name) in self.selected_ids] or devices
+            selected = [d for d in devices if not self.selected_ids or d.key in self.selected_ids] or devices
             lit_count = sum(1 for d in selected if d.is_on)
             any_on = lit_count > 0
 
@@ -1000,6 +1254,8 @@ def create_main_window(app: object, controller: LogindController) -> object:
                 self.status_subtitle.set_label("Click the power button or Turn Light On")
 
         def _poll_tick(self) -> bool:
+            self._sync_external_config()
+
             live = discover_keyboards()
             live_names = [d.led_name for d in live]
             shown_names = [d.led_name for d, _, _, _ in self._device_rows]
@@ -1007,8 +1263,10 @@ def create_main_window(app: object, controller: LogindController) -> object:
             if live_names != shown_names:
                 self._refresh_devices()
 
-            if self.keep_on:
+            if self.keep_on and self.desired_on:
                 for dev in self._get_selected_devices():
+                    if dev.key in self.disabled_ids:
+                        continue
                     if _read_int(dev.sysfs_path / "brightness", 0) == 0:
                         controller.set_brightness(dev, True)
 
@@ -1162,13 +1420,13 @@ def main(argv: list[str] | None = None) -> int:
             interval=max(0.1, args.interval),
         )
     if cmd == "autostart-on":
-        set_autostart(True, watch_mode=True, device_filter=args.device)
-        print(f"Autostart enabled: {AUTOSTART_FILE}")
-        return 0
+        ok, msg = set_autostart(True, device_filter=args.device)
+        print(msg)
+        return 0 if ok else 1
     if cmd == "autostart-off":
-        set_autostart(False)
-        print("Autostart disabled.")
-        return 0
+        ok, msg = set_autostart(False)
+        print(msg)
+        return 0 if ok else 1
     if cmd == "gui":
         return run_gui(controller)
 
